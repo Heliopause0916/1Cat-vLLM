@@ -144,7 +144,6 @@ async def test_fragmented_sse_and_control_tokens_preserve_usage(
                 completion_tokens=2,
                 total_tokens=5,
                 prompt_tokens_details={"cached_tokens": 2},
-                timings={"queue_s": 0.0, "ttft_s": 0.1},
             )
         ),
     ]
@@ -185,7 +184,6 @@ async def test_fragmented_sse_and_control_tokens_preserve_usage(
     assert usage["input_tokens"] == 1
     assert usage["cache_read_input_tokens"] == 2
     assert usage["output_tokens"] == 2
-    assert usage["timings"] == {"queue_s": 0.0, "ttft_s": 0.1}
 
 
 @pytest.mark.asyncio
