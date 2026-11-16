@@ -52,7 +52,7 @@ from vllm.entrypoints.openai.engine.protocol import (
     DeltaToolCall,
     ErrorResponse,
     FunctionCall,
-    PerRequestTimingMetrics,
+    PerRequestMetrics,
     PromptTokenUsageInfo,
     RequestResponseMetadata,
     ToolCall,
@@ -62,6 +62,7 @@ from vllm.entrypoints.openai.engine.serving import (
     GenerationError,
     OpenAIServing,
     build_per_request_timing_metrics,
+    build_spec_decoding_metrics,
     clamp_prompt_logprobs,
     drop_misaligned_logprobs,
 )
@@ -1261,12 +1262,25 @@ class OpenAIServingChat(OpenAIServing):
                         cached_tokens=num_cached_tokens
                     )
 
-                metrics: PerRequestTimingMetrics | None = None
-                last_metrics = last_res.metrics if last_res is not None else None
-                if self.enable_per_request_metrics and request.n in (None, 1):
-                    metrics = build_per_request_timing_metrics(
-                        last_metrics, num_generation_tokens=completion_tokens
-                    )
+                # In streaming, metrics ride on this final usage chunk, which is
+                # only emitted when usage reporting is enabled (i.e.
+                # ``stream_options.include_usage=true`` or
+                # ``--enable-force-include-usage``).
+                stream_per_request_metrics: PerRequestMetrics | None = None
+                # See note in chat_completion_full_generator: suppress for n>1.
+                if (request.n or 1) == 1:
+                    if self.enable_per_request_metrics:
+                        last_metrics = (
+                            last_res.metrics if last_res is not None else None
+                        )
+                        stream_per_request_metrics = build_per_request_timing_metrics(
+                            last_metrics, completion_tokens
+                        )
+                    spec_stats = build_spec_decoding_metrics(last_res)
+                    if spec_stats is not None:
+                        if stream_per_request_metrics is None:
+                            stream_per_request_metrics = PerRequestMetrics()
+                        stream_per_request_metrics.speculative_decoding = spec_stats
 
                 final_usage_chunk = ChatCompletionStreamResponse(
                     id=request_id,
@@ -1276,7 +1290,7 @@ class OpenAIServingChat(OpenAIServing):
                     model=model_name,
                     usage=final_usage,
                     system_fingerprint=self.system_fingerprint,
-                    metrics=metrics,
+                    metrics=stream_per_request_metrics,
                 )
                 final_usage_data = final_usage_chunk.model_dump_json(
                     exclude_unset=True, exclude_none=True
@@ -1722,15 +1736,20 @@ class OpenAIServingChat(OpenAIServing):
         # ``final_res.prompt`` is the rendered chat-templated prompt text
         prompt_text = final_res.prompt if request.return_prompt_text else None
 
-        metrics: PerRequestTimingMetrics | None = None
-        if (
-            self.enable_per_request_metrics
-            and request.n in (None, 1)
-            and final_res.metrics is not None
-        ):
-            metrics = build_per_request_timing_metrics(
-                final_res.metrics, num_generation_tokens=num_generated_tokens
-            )
+        per_request_metrics: PerRequestMetrics | None = None
+        # Per-request metrics (timing + spec-decode acceptance) describe a single
+        # generation stream. For n>1 the stats belong to only one of the n
+        # sequences, so they cannot be attributed to the request; suppress.
+        if (request.n or 1) == 1:
+            if self.enable_per_request_metrics:
+                per_request_metrics = build_per_request_timing_metrics(
+                    final_res.metrics, num_generated_tokens
+                )
+            spec_stats = build_spec_decoding_metrics(final_res)
+            if spec_stats is not None:
+                if per_request_metrics is None:
+                    per_request_metrics = PerRequestMetrics()
+                per_request_metrics.speculative_decoding = spec_stats
 
         response = ChatCompletionResponse(
             id=request_id,
@@ -1744,7 +1763,7 @@ class OpenAIServingChat(OpenAIServing):
                 final_res.prompt_token_ids if request.return_token_ids else None
             ),
             prompt_text=prompt_text,
-            metrics=metrics,
+            metrics=per_request_metrics,
             kv_transfer_params=final_res.kv_transfer_params,
         )
 

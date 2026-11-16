@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-# Adapted from upstream PR #46768 (v0.25.0): per-request timing metrics.
+# Adapted from upstream PR #46768 (v0.25.0): per-request timing metrics,
+# upgraded to the current upstream PerRequestMetrics shape (including the
+# experimental speculative-decoding subtree).
 #
-# Test scope: the build_per_request_timing_metrics conversion helper and the
-# serialization of PerRequestTimingMetrics on the chat/completion response
-# objects. These run without instantiating the serving classes.
+# Test scope: the build_per_request_timing_metrics / build_spec_decoding_metrics
+# conversion helpers and the serialization of PerRequestMetrics on the
+# chat/completion response objects. These run without instantiating the serving
+# classes.
 #
 # The serving-layer mounting semantics are NOT covered here end-to-end because
 # they require a runtime engine: metrics are only populated when
@@ -45,12 +48,14 @@ from vllm.entrypoints.openai.completion.protocol import (
     CompletionStreamResponse,
 )
 from vllm.entrypoints.openai.engine.protocol import (
-    PerRequestTimingMetrics,
+    PerRequestMetrics,
     UsageInfo,
 )
 from vllm.entrypoints.openai.engine.serving import (
     build_per_request_timing_metrics,
+    build_spec_decoding_metrics,
 )
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.v1.metrics.stats import RequestStateStats
 
 
@@ -147,6 +152,7 @@ def test_per_request_metrics_serialization_chat():
         "queue_time_ms": 500.0,
         "mean_itl_ms": pytest.approx(1000.0 / 9),
         "tokens_per_second": pytest.approx(10.0 / 1.5),
+        "speculative_decoding": None,
     }
 
     # Streaming final usage chunk: serialized with exclude_unset=True and
@@ -198,6 +204,7 @@ def test_per_request_metrics_serialization_completion():
         "queue_time_ms": 500.0,
         "mean_itl_ms": pytest.approx(1000.0 / 9),
         "tokens_per_second": pytest.approx(10.0 / 1.5),
+        "speculative_decoding": None,
     }
 
     chunk = CompletionStreamResponse(
@@ -232,13 +239,13 @@ def test_build_per_request_timing_metrics_single_token():
 
 
 def test_per_request_metrics_serialization_all_none():
-    # A PerRequestTimingMetrics whose fields are all None is what the serving
+    # A PerRequestMetrics whose fields are all None is what the serving
     # layer attaches when the per-request guard is enabled but no engine
     # metrics are available (build() digests a missing last_res into an
     # all-None object). Verify no real values leak through either serializer
     # path.
     usage = UsageInfo(prompt_tokens=1, completion_tokens=1, total_tokens=2)
-    empty_metrics = PerRequestTimingMetrics()
+    empty_metrics = PerRequestMetrics()
 
     # Non-streaming: model_dump() (no exclusion) keeps the subtree as nulls.
     chat_response = ChatCompletionResponse(
@@ -259,6 +266,7 @@ def test_per_request_metrics_serialization_all_none():
         "queue_time_ms": None,
         "mean_itl_ms": None,
         "tokens_per_second": None,
+        "speculative_decoding": None,
     }
 
     completion_response = CompletionResponse(
@@ -293,3 +301,28 @@ def test_per_request_metrics_serialization_all_none():
     assert json.loads(
         completion_chunk.model_dump_json(exclude_unset=False, exclude_none=True)
     )["metrics"] == {}
+
+
+def test_build_spec_decoding_metrics_unavailable():
+    # 1Cat does not yet carry per-sequence spec-decode stats, so
+    # CompletionOutput has no spec_decode_metrics field and the builder
+    # yields None (the mounting layer then leaves the subtree unset).
+    assert build_spec_decoding_metrics(None) is None
+
+    final_res = RequestOutput(
+        request_id="req-1",
+        prompt="hello",
+        prompt_token_ids=[1, 2, 3],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="world",
+                token_ids=[4, 5],
+                cumulative_logprob=0.0,
+                logprobs=None,
+            )
+        ],
+        finished=True,
+    )
+    assert build_spec_decoding_metrics(final_res) is None

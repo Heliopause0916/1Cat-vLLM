@@ -34,7 +34,8 @@ from vllm.entrypoints.openai.engine.protocol import (
     FunctionCall,
     FunctionDefinition,
     GenerationError,
-    PerRequestTimingMetrics,
+    PerRequestMetrics,
+    SpeculativeDecodingMetrics,
 )
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
@@ -55,6 +56,7 @@ from vllm.inputs import EngineInput, PromptType
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.lora.request import LoRARequest
+from vllm.outputs import RequestOutput
 from vllm.renderers import ChatParams, TokenizeParams
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
@@ -636,19 +638,19 @@ def clamp_prompt_logprobs(
 def build_per_request_timing_metrics(
     metrics: RequestStateStats | None,
     num_generation_tokens: int,
-) -> PerRequestTimingMetrics:
-    """Build per-request timing metrics from ``RequestStateStats``.
+) -> PerRequestMetrics:
+    """Build per-request timing metrics from `RequestStateStats`.
 
-    ``generation_time_ms`` is the decode interval only (first output token to
+    `generation_time_ms` is the decode interval only (first output token to
     last output token); it excludes both queue wait and prefill/TTFT.
-    ``tokens_per_second`` is overall output throughput: all generated tokens
+    `tokens_per_second` is overall output throughput: all generated tokens
     over the inference interval (scheduling to last output token), so it counts
-    the prefill/TTFT phase and is not simply the reciprocal of ``mean_itl_ms``.
-    Each field is left ``None`` when the timestamps it depends on are
+    the prefill/TTFT phase and is not simply the reciprocal of `mean_itl_ms`.
+    Each field is left `None` when the timestamps it depends on are
     unavailable.
     """
     if metrics is None:
-        return PerRequestTimingMetrics()
+        return PerRequestMetrics()
 
     queued_ts = metrics.queued_ts
     scheduled_ts = metrics.scheduled_ts
@@ -679,10 +681,30 @@ def build_per_request_timing_metrics(
         if inference_time_ms > 0:
             tokens_per_second = num_generation_tokens / inference_time_ms * 1000
 
-    return PerRequestTimingMetrics(
+    return PerRequestMetrics(
         time_to_first_token_ms=time_to_first_token_ms,
         generation_time_ms=generation_time_ms,
         queue_time_ms=queue_time_ms,
         mean_itl_ms=mean_itl_ms,
         tokens_per_second=tokens_per_second,
     )
+
+
+def build_spec_decoding_metrics(
+    final_res: "RequestOutput | None",
+) -> SpeculativeDecodingMetrics | None:
+    """Build per-request spec-decode acceptance metrics from the single output
+    sequence, or `None` when unavailable (metrics disabled, or no sequence
+    yet).
+
+    Only meaningful for single-sequence requests; callers suppress it for n>1.
+    """
+    if final_res is None or not final_res.outputs:
+        return None
+    # 1Cat does not yet carry per-sequence spec-decode stats
+    # (`CompletionOutput.spec_decode_metrics`), so this always reads None
+    # until the engine-side infrastructure is ported.
+    metrics = getattr(final_res.outputs[0], "spec_decode_metrics", None)
+    if metrics is None:
+        return None
+    return SpeculativeDecodingMetrics(**metrics.to_dict())

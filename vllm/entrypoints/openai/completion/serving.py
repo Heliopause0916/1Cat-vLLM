@@ -24,7 +24,7 @@ from vllm.entrypoints.openai.completion.protocol import (
 )
 from vllm.entrypoints.openai.engine.protocol import (
     ErrorResponse,
-    PerRequestTimingMetrics,
+    PerRequestMetrics,
     PromptTokenUsageInfo,
     RequestResponseMetadata,
     UsageInfo,
@@ -33,6 +33,7 @@ from vllm.entrypoints.openai.engine.serving import (
     GenerationError,
     OpenAIServing,
     build_per_request_timing_metrics,
+    build_spec_decoding_metrics,
     clamp_prompt_logprobs,
     drop_misaligned_logprobs,
 )
@@ -457,16 +458,26 @@ class OpenAIServingCompletion(OpenAIServing):
                 )
 
             if include_usage:
-                metrics: PerRequestTimingMetrics | None = None
-                last_metrics = last_res.metrics if last_res is not None else None
-                if (
-                    self.enable_per_request_metrics
-                    and request.n == 1
-                    and num_prompts == 1
-                ):
-                    metrics = build_per_request_timing_metrics(
-                        last_metrics, num_generation_tokens=total_completion_tokens
-                    )
+                # In streaming, metrics ride on this final usage chunk, which is
+                # only emitted when usage reporting is enabled (i.e.
+                # ``stream_options.include_usage=true`` or
+                # ``--enable-force-include-usage``).
+                stream_per_request_metrics: PerRequestMetrics | None = None
+                # See note in request_output_to_completion_response: suppress when
+                # not attributable to one stream (multi-prompt or n>1).
+                if num_prompts == 1 and (request.n or 1) == 1:
+                    if self.enable_per_request_metrics:
+                        last_metrics = (
+                            last_res.metrics if last_res is not None else None
+                        )
+                        stream_per_request_metrics = build_per_request_timing_metrics(
+                            last_metrics, total_completion_tokens
+                        )
+                    spec_stats = build_spec_decoding_metrics(last_res)
+                    if spec_stats is not None:
+                        if stream_per_request_metrics is None:
+                            stream_per_request_metrics = PerRequestMetrics()
+                        stream_per_request_metrics.speculative_decoding = spec_stats
 
                 final_usage_chunk = CompletionStreamResponse(
                     id=request_id,
@@ -475,7 +486,7 @@ class OpenAIServingCompletion(OpenAIServing):
                     choices=[],
                     usage=final_usage_info,
                     system_fingerprint=self.system_fingerprint,
-                    metrics=metrics,
+                    metrics=stream_per_request_metrics,
                 )
                 final_usage_data = final_usage_chunk.model_dump_json(
                     exclude_unset=False, exclude_none=True
@@ -613,16 +624,24 @@ class OpenAIServingCompletion(OpenAIServing):
         if final_res_batch:
             kv_transfer_params = final_res_batch[0].kv_transfer_params
 
-        metrics: PerRequestTimingMetrics | None = None
-        if (
-            self.enable_per_request_metrics
-            and request.n == 1
-            and len(final_res_batch) == 1
-            and final_res_batch[0].metrics is not None
-        ):
-            metrics = build_per_request_timing_metrics(
-                final_res_batch[0].metrics, num_generation_tokens=num_generated_tokens
-            )
+        per_request_metrics: PerRequestMetrics | None = None
+        # Per-request metrics (timing + spec-decode acceptance) describe a single
+        # generation stream, so suppress them when they cannot be attributed to
+        # one: multiple prompts (timestamps span prompts) or n>1 (stats belong to
+        # one of the n sequences).
+        if len(final_res_batch) == 1 and (request.n or 1) == 1:
+            if self.enable_per_request_metrics:
+                last_metrics = (
+                    last_final_res.metrics if last_final_res is not None else None
+                )
+                per_request_metrics = build_per_request_timing_metrics(
+                    last_metrics, num_generated_tokens
+                )
+            spec_stats = build_spec_decoding_metrics(last_final_res)
+            if spec_stats is not None:
+                if per_request_metrics is None:
+                    per_request_metrics = PerRequestMetrics()
+                per_request_metrics.speculative_decoding = spec_stats
 
         return CompletionResponse(
             id=request_id,
@@ -632,7 +651,7 @@ class OpenAIServingCompletion(OpenAIServing):
             usage=usage,
             system_fingerprint=self.system_fingerprint,
             kv_transfer_params=kv_transfer_params,
-            metrics=metrics,
+            metrics=per_request_metrics,
         )
 
     def _create_completion_logprobs(
