@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import hashlib
 import math
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
@@ -239,6 +241,11 @@ class SpeculativeConfig:
     non-tree speculation. ``None`` automatically enables the SM70
     FP16 Qwen4Exp TP4 MTP route with greedy drafts. Explicit booleans override
     automatic selection; other routes retain full-logits selection."""
+    disable_lookahead_block_hashes: bool = False
+    """Disable lookahead block hashes for EAGLE-like speculative methods and
+    fall back to dropping the trailing prefix-cache block. Lookahead hashes
+    also cover the token after each block, so engines sharing a KV store and
+    external consumers of KV cache events must use the same setting."""
 
     # Ngram proposer configuration
     prompt_lookup_max: int | None = Field(default=None, ge=1)
@@ -254,6 +261,16 @@ class SpeculativeConfig:
     keeps its trained width and lookup may fill the extra target-verification
     positions. Only valid with ``method='dflash'`` and a DFlash2 selector
     capability."""
+    draft_token_map: str | None = None
+    """Path to a list of target token ids that the MTP drafter may propose
+    (FR-Spec). The drafter's shared lm_head is restricted to these rows, which
+    cuts its cost per draft token; the target still verifies with the full
+    vocabulary, so the output is unchanged. Accepts SGLang's
+    `--speculative-token-map` file (`.pt`) or a JSON list; EOS ids are always
+    included. Requires method 'mtp', an unquantized lm_head shared with the
+    target, and Model Runner V2. Backport of vllm-project/vllm#59740."""
+    draft_token_map_sha256: str | None = Field(default=None, init=False)
+    """Initialization-bound token-map identity, checked again by each worker."""
 
     # Alternative drafting strategies
     parallel_drafting: bool = False
@@ -444,6 +461,8 @@ class SpeculativeConfig:
         factors: list[Any] = [
             ("use_local_argmax_reduction", self.use_local_argmax_reduction)
         ]
+        if self.draft_token_map is not None:
+            factors.append(("draft_token_map_sha256", self.draft_token_map_sha256))
         if self.method == "dspark":
             factors.append(
                 ("diagnostic_confidence_logits", self.diagnostic_confidence_logits)
@@ -482,8 +501,10 @@ class SpeculativeConfig:
         if self.method == "mtp":
             factors.append(("mtp_expert_quantization", self.mtp_expert_quantization))
 
-        # The specific layers used also affect the computation graph
         if uses_aux_hidden_states and self.draft_model_config is not None:
+            factors.append(self.draft_model_config.compute_hash())
+
+            # The specific layers used also affect the computation graph.
             layer_ids = getattr(
                 self.draft_model_config.hf_config,
                 "eagle_aux_hidden_state_layer_ids",
@@ -499,7 +520,7 @@ class SpeculativeConfig:
                 # Convert to tuple to make it hashable
                 factors.append(tuple(layer_ids))
 
-        if self.use_dflash_ddtree() and not self.ddtree_disable_tree_verify:
+        if self.uses_tree_verification():
             factors.append(
                 (
                     "dflash_ddtree",
@@ -1148,12 +1169,16 @@ class SpeculativeConfig:
                         self.draft_model_config.max_model_len,
                         self.target_model_config.max_model_len,
                     )
-                if (
-                    self.method == "dspark"
-                    and __import__("os").environ.get("VLLM_V41_PACKED_KV", "0") == "1"
+                if self.method == "dspark" and (
+                    __import__("os").environ.get("VLLM_V41_PACKED_KV", "0") == "1"
+                    or getattr(
+                        self.target_model_config.hf_text_config, "model_type", None
+                    )
+                    == "deepseek_v41_text"
                 ):
                     # V4.1 DSpark attends only its sliding window and rotates
-                    # RoPE on the fly past its table: it covers the target length.
+                    # RoPE on the fly past its table: it covers the target length
+                    # (without this, requests past its 16K table get no drafts).
                     self.draft_model_config.max_model_len = max(
                         self.draft_model_config.max_model_len,
                         self.target_model_config.max_model_len,
@@ -1205,7 +1230,7 @@ class SpeculativeConfig:
             and draft_config is not None
             and draft_config.hf_config.architectures == ["Qwen4ExpMTP"]
             and draft_config.dtype == torch.float16
-            and self.draft_parallel_config.tensor_parallel_size == 4
+            and self.draft_parallel_config.tensor_parallel_size in (2, 4)
             and current_platform.is_cuda()
             and current_platform.is_device_capability((7, 0))
         )
@@ -1520,6 +1545,14 @@ class SpeculativeConfig:
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
             )
+        if self.draft_token_map is not None and self.method != "mtp":
+            raise ValueError(
+                f"draft_token_map requires method 'mtp', got {self.method!r}."
+            )
+        if self.draft_token_map is not None and self.draft_token_map_sha256 is None:
+            self.draft_token_map_sha256 = hashlib.sha256(
+                Path(self.draft_token_map).read_bytes()
+            ).hexdigest()
         if self.ngram_assist:
             if not self.use_dflash():
                 raise ValueError("ngram_assist is only supported with method='dflash'.")
@@ -1681,6 +1714,14 @@ class SpeculativeConfig:
             and not self.disable_eagle_block_drop
         )
 
+    def use_multi_module_mtp(self) -> bool:
+        if self.method != "mtp" or self.draft_model_config is None:
+            return False
+        num_mtp_layers = getattr(
+            self.draft_model_config.hf_config, "num_nextn_predict_layers", 1
+        )
+        return min(num_mtp_layers, self.num_speculative_tokens) > 1
+
     def use_dflash(self) -> bool:
         return self.method == "dflash"
 
@@ -1693,9 +1734,16 @@ class SpeculativeConfig:
     def use_dspark(self) -> bool:
         return self.method == "dspark"
 
+    def uses_tree_verification(self) -> bool:
+        return self.use_dflash_ddtree() and not self.ddtree_disable_tree_verify
+
+    def supports_pp_row_retention(self) -> bool:
+        """Incremental GPU drafting and tree-path acceptance need other state."""
+        return not (self.use_ngram_gpu() or self.use_dflash_ddtree())
+
     def num_speculative_state_tokens(self) -> int:
         num_spec_tokens = self.num_speculative_tokens or 0
-        if self.use_dflash_ddtree() and not self.ddtree_disable_tree_verify:
+        if self.uses_tree_verification():
             return max(num_spec_tokens, self.ddtree_budget or num_spec_tokens)
         return num_spec_tokens
 

@@ -138,6 +138,12 @@ else:
 
 logger = init_logger(__name__)
 
+# Verified hybrid GDN prefix-cache geometry of the release recipes: 2048-token
+# pages and recurrent checkpoints, plus periodic checkpoints every 8192 tokens.
+_HYBRID_PREFIX_BLOCK_SIZE = 2048
+_HYBRID_PREFIX_RETENTION_INTERVAL = 8192
+_UNSET_RETENTION_INTERVAL = -1
+
 
 def _resolve_sm70_flash_v100_kv_cache_dtype_alias(
     requested_dtype: str,
@@ -536,11 +542,11 @@ class EngineArgs:
     )
     block_size: int | None = None
     enable_prefix_caching: bool | None = None
-    prefix_cache_retention_interval: int | None = (
-        CacheConfig.prefix_cache_retention_interval
-    )
+    # _UNSET_RETENTION_INTERVAL marks "not given", so an explicit 0 (and the
+    # dense-admission None) survive the hybrid serving defaults.
+    prefix_cache_retention_interval: int | None = _UNSET_RETENTION_INTERVAL
     mamba_tail_checkpoint: bool = CacheConfig.mamba_tail_checkpoint
-    partial_prefix_cache: bool = CacheConfig.partial_prefix_cache
+    partial_prefix_cache: bool | None = None
     prefix_caching_hash_algo: PrefixCachingHashAlgo = (
         CacheConfig.prefix_caching_hash_algo
     )
@@ -559,8 +565,12 @@ class EngineArgs:
     max_num_partial_prefills: int = SchedulerConfig.max_num_partial_prefills
     max_long_partial_prefills: int = SchedulerConfig.max_long_partial_prefills
     long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold
-    mixed_prefill_step_latency_ms: float = SchedulerConfig.mixed_prefill_step_latency_ms
+    mixed_prefill_step_latency_ms: float = 0.0
     mixed_prefill_min_tokens: int = SchedulerConfig.mixed_prefill_min_tokens
+    split_mtp_phase_pure: bool | None = SchedulerConfig.split_mtp_phase_pure
+    split_mtp_prefill_cap: int = SchedulerConfig.split_mtp_prefill_cap
+    short_prompt_chunk_tokens: int = SchedulerConfig.short_prompt_chunk_tokens
+    short_prompt_threshold: int = SchedulerConfig.short_prompt_threshold
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
@@ -1188,13 +1198,17 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--prefix-cache-retention-interval",
-            **cache_kwargs["prefix_cache_retention_interval"],
+            **{
+                **cache_kwargs["prefix_cache_retention_interval"],
+                "default": _UNSET_RETENTION_INTERVAL,
+            },
         )
         cache_group.add_argument(
             "--mamba-tail-checkpoint", **cache_kwargs["mamba_tail_checkpoint"]
         )
         cache_group.add_argument(
-            "--partial-prefix-cache", **cache_kwargs["partial_prefix_cache"]
+            "--partial-prefix-cache",
+            **{**cache_kwargs["partial_prefix_cache"], "default": None},
         )
         cache_group.add_argument(
             "--calculate-kv-scales", **cache_kwargs["calculate_kv_scales"]
@@ -1452,11 +1466,27 @@ class EngineArgs:
         # multi-step scheduling has been removed; corresponding arguments
         scheduler_group.add_argument(
             "--mixed-prefill-step-latency-ms",
-            **scheduler_kwargs["mixed_prefill_step_latency_ms"],
+            **{**scheduler_kwargs["mixed_prefill_step_latency_ms"], "default": 0.0},
         )
         scheduler_group.add_argument(
             "--mixed-prefill-min-tokens",
             **scheduler_kwargs["mixed_prefill_min_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--split-mtp-phase-pure",
+            **scheduler_kwargs["split_mtp_phase_pure"],
+        )
+        scheduler_group.add_argument(
+            "--split-mtp-prefill-cap",
+            **scheduler_kwargs["split_mtp_prefill_cap"],
+        )
+        scheduler_group.add_argument(
+            "--short-prompt-chunk-tokens",
+            **scheduler_kwargs["short_prompt_chunk_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--short-prompt-threshold",
+            **scheduler_kwargs["short_prompt_threshold"],
         )
         # are no longer supported.
         scheduler_group.add_argument(
@@ -1779,21 +1809,45 @@ class EngineArgs:
         )
         return SpeculativeConfig(**self.speculative_config)
 
+    def _apply_hybrid_prefix_cache_geometry(self) -> list[str]:
+        """Default hybrid GDN prefix caching to the verified release geometry.
+
+        The generic defaults (16-token pages, Mamba block = page) never produce
+        a reusable recurrent checkpoint on these models (#1422). Explicit
+        values are kept; the retention interval only replaces its default.
+        """
+        updates: list[str] = []
+        if self.block_size is None and self.mamba_block_size is None:
+            self.block_size = _HYBRID_PREFIX_BLOCK_SIZE
+            self.mamba_block_size = _HYBRID_PREFIX_BLOCK_SIZE
+            updates.append(f"block_size={self.block_size}")
+            updates.append(f"mamba_block_size={self.mamba_block_size}")
+        if self.partial_prefix_cache is None:
+            self.partial_prefix_cache = True
+            updates.append("partial_prefix_cache=True")
+        if (
+            self.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
+            # With authoritative host KV the device state pool is small:
+            # periodic checkpoints evicted other sessions' tail states and
+            # forced full re-prefills (64K x4: 28.9 -> 97.9 tok/s without them).
+            and not getattr(self.kernel_config, "qsa_host_kv", False)
+            # Only the verified geometry: elsewhere the interval might not be a
+            # multiple of the resolved alignment and would reject startup.
+            and self.block_size == _HYBRID_PREFIX_BLOCK_SIZE
+            and self.mamba_block_size == _HYBRID_PREFIX_BLOCK_SIZE
+        ):
+            self.prefix_cache_retention_interval = _HYBRID_PREFIX_RETENTION_INTERVAL
+            updates.append(
+                f"prefix_cache_retention_interval={self.prefix_cache_retention_interval}"
+            )
+        return updates
+
     def _maybe_apply_sm70_mtp_defaults(
         self,
         usage_context: UsageContext | None,
         model_config: ModelConfig,
     ) -> None:
         """Apply the 1Cat SM70 speculative serving defaults."""
-        mtp_defaults_disabled = (
-            envs.VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS
-            or envs.VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS
-        )
-        explicit_dflash = isinstance(self.speculative_config, dict) and (
-            self.speculative_config.get("method") == "dflash"
-        )
-        if mtp_defaults_disabled and not explicit_dflash:
-            return
         if not current_platform.is_cuda_alike():
             return
         try:
@@ -1823,6 +1877,27 @@ class EngineArgs:
         ):
             self.mamba_cache_mode = "align"
             profile_updates.append("mamba_cache_mode=align")
+        if (
+            self.enable_prefix_caching
+            and has_linear_attention
+            and self.mamba_cache_mode == "align"
+        ):
+            profile_updates.extend(self._apply_hybrid_prefix_cache_geometry())
+
+        mtp_defaults_disabled = (
+            envs.VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS
+            or envs.VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS
+        )
+        explicit_dflash = isinstance(self.speculative_config, dict) and (
+            self.speculative_config.get("method") == "dflash"
+        )
+        if mtp_defaults_disabled and not explicit_dflash:
+            if profile_updates:
+                logger.info_once(
+                    "Applied hybrid prefix-cache serving defaults: %s.",
+                    ", ".join(profile_updates),
+                )
+            return
 
         if self.speculative_config is None:
             enable_auto_mtp = (
@@ -2005,6 +2080,13 @@ class EngineArgs:
         self._check_feature_supported()
         self._maybe_apply_sm70_mtp_defaults(usage_context, model_config)
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
+        _layer_types = getattr(model_config.hf_text_config, "layer_types", None) or []
+        if (
+            self.enable_prefix_caching
+            and self.mamba_cache_mode == "align"
+            and any(lt == "linear_attention" for lt in _layer_types)
+        ):
+            self._apply_hybrid_prefix_cache_geometry()
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
         if not is_interleaved(model_config.hf_text_config):
@@ -2036,9 +2118,13 @@ class EngineArgs:
             sliding_window=sliding_window,
             enable_prefix_caching=self.enable_prefix_caching,
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
-            prefix_cache_retention_interval=self.prefix_cache_retention_interval,
+            prefix_cache_retention_interval=(
+                CacheConfig.prefix_cache_retention_interval
+                if self.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
+                else self.prefix_cache_retention_interval
+            ),
             mamba_tail_checkpoint=self.mamba_tail_checkpoint,
-            partial_prefix_cache=self.partial_prefix_cache,
+            partial_prefix_cache=bool(self.partial_prefix_cache),
             calculate_kv_scales=self.calculate_kv_scales,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
@@ -2307,6 +2393,17 @@ class EngineArgs:
         assert model_config.max_model_len is not None, (
             "max_model_len must be set by this point"
         )
+        split_mtp_phase_pure = self.split_mtp_phase_pure
+        if split_mtp_phase_pure is None:
+            if self.mixed_prefill_step_latency_ms > 0:
+                split_mtp_phase_pure = False
+            elif (
+                self.enable_chunked_prefill
+                and model_config.runner_type == "generate"
+                and not model_config.is_encoder_decoder
+                and self.pipeline_parallel_size == 1
+            ):
+                split_mtp_phase_pure = True
         scheduler_config = SchedulerConfig(
             runner_type=model_config.runner_type,
             max_num_batched_tokens=self.max_num_batched_tokens,
@@ -2323,6 +2420,10 @@ class EngineArgs:
             long_prefill_token_threshold=self.long_prefill_token_threshold,
             mixed_prefill_step_latency_ms=self.mixed_prefill_step_latency_ms,
             mixed_prefill_min_tokens=self.mixed_prefill_min_tokens,
+            split_mtp_phase_pure=split_mtp_phase_pure,
+            split_mtp_prefill_cap=self.split_mtp_prefill_cap,
+            short_prompt_chunk_tokens=self.short_prompt_chunk_tokens,
+            short_prompt_threshold=self.short_prompt_threshold,
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),

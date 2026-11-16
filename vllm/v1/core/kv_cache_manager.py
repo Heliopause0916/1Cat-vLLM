@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Literal, overload
 
 import vllm.envs as envs
+from vllm.config.cache import KVRetentionConfig
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -19,6 +20,7 @@ from vllm.v1.core.partial_prefix_cache import (
     tail_mm_items,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -38,7 +40,7 @@ logger = init_logger(__name__)
 
 
 _V41_SESSION_PREFIX = envs.VLLM_V41_SESSION_PREFIX == "1"
-# A hit at P needs window rows [P - 128, P) still in the 256-row rings.
+# Available rewind behind the last committed token, before rejected drafts.
 _V41_RING_REACH = 128
 
 
@@ -136,6 +138,7 @@ class KVCacheManager:
         max_in_flight_tokens: int | None = None,
         enable_caching: bool = True,
         use_eagle: bool = False,
+        use_lookahead_block_hashes: bool = False,
         log_stats: bool = False,
         enable_kv_cache_events: bool = False,
         dcp_world_size: int = 1,
@@ -143,8 +146,11 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         prefix_cache_retention_interval: int | None = None,
         partial_prefix_cache: bool = False,
+        num_speculative_tokens: int = 0,
+        retention_policy: KVRetentionConfig | None = None,
     ) -> None:
         self.max_model_len = max_model_len
+        self.num_speculative_tokens = num_speculative_tokens
         # When unset, fall back to `max_model_len` so the recycling-aware cap
         # collapses to the prior (uncapped) admission behavior. The scheduler
         # always supplies the real value at runtime.
@@ -171,6 +177,8 @@ class KVCacheManager:
             pcp_world_size=pcp_world_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
+            use_lookahead_block_hashes=use_lookahead_block_hashes,
+            retention_policy=retention_policy,
         )
         self.coordinator.configure_prefix_cache_retention(
             prefix_cache_retention_interval
@@ -180,6 +188,7 @@ class KVCacheManager:
         self.kv_cache_config = kv_cache_config
         self._step = 0
         self._block_copies: list[tuple[int, int]] = []
+        self._block_copy_groups: list[int] = []
         # (release step, blocks): copy endpoints kept until the copy has run.
         self._deferred_release: list[tuple[int, list[KVCacheBlock]]] = []
         # (request, boundary, num_preemptions) whose step ends at a boundary.
@@ -233,22 +242,30 @@ class KVCacheManager:
         if last is None or hit % 2:
             return False
         tokens, processed = last
-        if not processed - _V41_RING_REACH <= hit <= processed:
+        # Rejected drafts after the committed token may have overwritten
+        # older window slots. Reserve their actual configured lookahead.
+        reach = max(0, _V41_RING_REACH - max(0, self.num_speculative_tokens - 1))
+        if not processed - reach <= hit <= processed:
             return False
         return list(request.all_token_ids)[:hit] == tokens[:hit]
 
     def _init_partial_prefix_cache(self, hash_block_size: int) -> None:
         managers = self.coordinator.single_type_managers
         supported = any(isinstance(m, MambaManager) for m in managers) and all(
-            type(m) in (FullAttentionManager, SlidingWindowManager)
+            type(m)
+            in (
+                FullAttentionManager,
+                SlidingWindowManager,
+                CircularBufferManager,
+            )
             or (isinstance(m, MambaManager) and m.mamba_cache_mode == "align")
             for m in managers
         )
         if not supported:
             logger.warning(
-                "Partial prefix cache supports full-attention, sliding-window "
-                "and aligned Mamba groups; keeping block-aligned hits "
-                "(groups: %s).",
+                "Partial prefix cache supports full-attention, sliding-window, "
+                "circular-buffer and aligned Mamba groups; keeping block-aligned "
+                "hits (groups: %s).",
                 [type(m).__name__ for m in managers],
             )
             return
@@ -260,9 +277,10 @@ class KVCacheManager:
             return
         self.partial_cache = PartialPrefixCache(
             block_pool=self.block_pool,
-            # Allocation reclaims entries under pressure; the bound keeps a
-            # burst of new turns from displacing the full-block cache.
-            max_blocks=max(2 * len(managers), self.block_pool.num_gpu_blocks // 4),
+            # Allocation reclaims entries under pressure; allow active
+            # concurrent multi-turn agents to retain turn snapshots without
+            # evicting each other while free blocks remain available.
+            max_blocks=max(4 * len(managers), self.block_pool.num_gpu_blocks * 2 // 3),
         )
         logger.info(
             "Partial prefix cache enabled: %d-token boundary blocks, %d groups, "
@@ -291,6 +309,8 @@ class KVCacheManager:
 
     def _partial_block_range(self, manager, boundary: int) -> tuple[int, int]:
         """Block indices ``[first, last]`` an entry keeps for one group."""
+        if isinstance(manager, CircularBufferManager):
+            return 0, 0
         block_size = manager.block_size
         last = (boundary - 1) // block_size
         if isinstance(manager, SlidingWindowManager):
@@ -352,7 +372,9 @@ class KVCacheManager:
         blocks: list[list[KVCacheBlock]] = []
         for group_id, manager in enumerate(self.coordinator.single_type_managers):
             first, _ = self._partial_block_range(manager, boundary)
-            if isinstance(manager, FullAttentionManager):
+            if isinstance(manager, CircularBufferManager):
+                blocks.append(list(entry.blocks[group_id]))
+            elif isinstance(manager, FullAttentionManager):
                 group_hashes = (
                     hashes
                     if manager.block_size == self.hash_block_size
@@ -374,10 +396,24 @@ class KVCacheManager:
                     [self.block_pool.null_block] * first + entry.blocks[group_id]
                 )
         demand = {group_id: 1 for group_id, copy in enumerate(entry.copy_last) if copy}
-        if not self.block_pool.can_allocate_group_blocks(demand):
+        while (
+            not self._can_allocate(demand)
+            and len(cache.entries) > 1
+            and cache.evict_one()
+        ):
+            pass
+        if not self._can_allocate(demand):
             return None
         request.partial_prefix_entry = entry
         return tuple(blocks), boundary
+
+    def _can_allocate(self, demand: dict[int, int]) -> bool:
+        # Partition quotas alone pass whenever the pool is not partitioned;
+        # an empty pool must skip optional copies, not raise (#1483).
+        num_blocks = sum(demand.values())
+        return num_blocks <= self.block_pool.get_num_free_blocks() and (
+            self.block_pool.can_allocate_group_blocks(demand)
+        )
 
     def _defer_release(self, blocks: list[KVCacheBlock]) -> None:
         # Async scheduling runs up to two steps ahead of the worker; the copy
@@ -401,6 +437,7 @@ class KVCacheManager:
             target = self.block_pool.get_new_blocks(1, group_id)[0]
             req_blocks[last] = target
             self._block_copies.append((source.block_id, target.block_id))
+            self._block_copy_groups.append(group_id)
             sources.append(source)
         # Keep the reference taken by the cache hit until the copy has run.
         if sources:
@@ -430,10 +467,10 @@ class KVCacheManager:
             if len(sources) != len(managers):
                 continue
             demand = {g: len(blocks) for g, blocks in enumerate(sources)}
-            while not self.block_pool.can_allocate_group_blocks(demand):
+            while not self._can_allocate(demand):
                 if not cache.evict_one():
                     break
-            if not self.block_pool.can_allocate_group_blocks(demand):
+            if not self._can_allocate(demand):
                 continue
             targets: list[list[KVCacheBlock]] = []
             for group_id, group_sources in enumerate(sources):
@@ -442,6 +479,7 @@ class KVCacheManager:
                 )
                 for source, target in zip(group_sources, group_targets):
                     self._block_copies.append((source.block_id, target.block_id))
+                    self._block_copy_groups.append(group_id)
                 targets.append(group_targets)
             flat = [block for blocks in sources for block in blocks]
             # The request may release these blocks this step.
@@ -452,7 +490,11 @@ class KVCacheManager:
                     key=key,
                     length=boundary,
                     blocks=targets,
-                    copy_last=[boundary % m.block_size != 0 for m in managers],
+                    copy_last=[
+                        isinstance(m, CircularBufferManager)
+                        or boundary % m.block_size != 0
+                        for m in managers
+                    ],
                     ready_step=self._step,
                 )
             )
@@ -473,7 +515,15 @@ class KVCacheManager:
 
     def take_block_copies(self) -> list[tuple[int, int]]:
         copies, self._block_copies = self._block_copies, []
+        self._block_copy_groups = []
         return copies
+
+    def take_block_copies_with_groups(
+        self,
+    ) -> tuple[list[tuple[int, int]], list[int]]:
+        copies, self._block_copies = self._block_copies, []
+        groups, self._block_copy_groups = self._block_copy_groups, []
+        return copies, groups
 
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int]:
         """Get the computed (cached) blocks for the request.
@@ -702,6 +752,7 @@ class KVCacheManager:
 
         if not self._reclaim_partial_blocks(num_blocks_to_allocate):
             # Cannot allocate new blocks
+            request.partial_prefix_entry = None
             return None
 
         if (
@@ -812,6 +863,9 @@ class KVCacheManager:
             for _, blocks in self._deferred_release:
                 self.block_pool.free_blocks(blocks)
             self._deferred_release = []
+            self._pending_snapshots = []
+            self._block_copies = []
+            self._block_copy_groups = []
         if not self.block_pool.reset_prefix_cache():
             return False
         if self.log_stats:

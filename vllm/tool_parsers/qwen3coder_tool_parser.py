@@ -114,6 +114,7 @@ class Qwen3CoderToolParser(ToolParser):
         self.current_param_value = ""
         self.param_count = 0
         self.in_param = False
+        self.param_raw_streamed = 0
         self.in_function = False
         self.accumulated_text = ""
         self.json_started = False
@@ -122,6 +123,45 @@ class Qwen3CoderToolParser(ToolParser):
         self.accumulated_params = {}
         self.streaming_request = None
         self.json_tool_calls_streamed = 0
+        # Closed <tool_call> blocks without a function header hold no call, so
+        # the block index runs ahead of current_tool_index by this count, and
+        # content is searched for new tool markers only after the last one.
+        self.skipped_tool_blocks = 0
+        self.content_search_start = 0
+
+    def _current_tool_block(self) -> int:
+        """Index of the <tool_call> block the streaming parser is in."""
+        return self.current_tool_index + self.skipped_tool_blocks
+
+    def _skip_tool_block(
+        self, current_text: str, block_end_idx: int
+    ) -> DeltaMessage | None:
+        """Leave a closed block without a function header and stream the
+        text after it, so neither content nor later calls are lost."""
+        self.skipped_tool_blocks += 1
+        self.content_search_start = block_end_idx + len(self.tool_call_end_token)
+        # A buffered/speculative delta can contain many closed empty blocks.
+        # Scan those iteratively so recovery does not consume Python frames.
+        starts = self._tool_start_positions(current_text)
+        while self._current_tool_block() < len(starts):
+            start = starts[self._current_tool_block()]
+            end = current_text.find(self.tool_call_end_token, start)
+            if end == -1:
+                return self._stream_current_tool_block(current_text)
+            block = current_text[start : end + len(self.tool_call_end_token)]
+            if self.tool_call_prefix in block:
+                return self._stream_current_tool_block(current_text)
+            self.skipped_tool_blocks += 1
+            self.content_search_start = end + len(self.tool_call_end_token)
+
+        self.is_tool_call_started = False
+        # Nothing after the block has been emitted yet: while inside it, the
+        # parser swallowed every delta, also text after its end.
+        tail = current_text[self.content_search_start :]
+        held_prefix = self._trailing_tool_marker_prefix(current_text)
+        if held_prefix:
+            tail = tail[: -len(held_prefix)]
+        return DeltaMessage(content=tail) if tail else None
 
     def _convert_param_value(
         self, param_value: str, param_name: str, param_config: dict, func_name: str
@@ -132,6 +172,67 @@ class Qwen3CoderToolParser(ToolParser):
         param_schema = param_config.get(param_name, {})
         param_types = extract_types_from_schema(param_schema)
         return coerce_to_schema_type(param_value, param_types)
+
+    def _is_streamable_string_param(
+        self, param_name: str, param_config: dict[str, Any]
+    ) -> bool:
+        """Return True only when the schema strictly types the param as string."""
+        if param_name not in param_config:
+            return False
+        raw_types = extract_types_from_schema(param_config[param_name])
+        normalized = {t.strip().lower() for t in raw_types}
+        return normalized in ({"string"}, {"str"}, {"text"})
+
+    def _safe_streamable_string_len(self, raw_body: str, min_offset: int) -> int:
+        """Safe prefix length of an open XML string value that cannot be markup.
+
+        Holds back:
+        1. Any complete ``</parameter>`` whose suffix could still become a
+           structural boundary once more lookahead tokens arrive.
+        2. Any trailing ``<...`` suffix that could complete into a closing or
+           sibling tag.
+        3. One trailing ``\\n``, because XML parameter parsing strips a single
+           final ``\\n`` immediately preceding ``</parameter>``.
+        """
+        safe_end = len(raw_body)
+        container_prefixes = (
+            self.function_end_token,
+            self.tool_call_end_token,
+            self.parameter_prefix,
+        )
+        search_from = max(0, min_offset)
+        while True:
+            close_idx = raw_body.find(self.parameter_end_token, search_from)
+            if close_idx == -1 or close_idx >= safe_end:
+                break
+            rem = raw_body[close_idx + len(self.parameter_end_token) :].lstrip()
+            could_be_structural = (
+                not rem
+                or any(tok.startswith(rem) for tok in container_prefixes)
+                or (rem.startswith(self.parameter_prefix) and ">" not in rem)
+            )
+            if could_be_structural:
+                safe_end = close_idx
+                break
+            search_from = close_idx + len(self.parameter_end_token)
+
+        lt_idx = raw_body.rfind("<", 0, safe_end)
+        if lt_idx != -1:
+            tail = raw_body[lt_idx:safe_end]
+            tag_prefixes = (
+                self.parameter_end_token,
+                self.function_end_token,
+                self.tool_call_end_token,
+                self.parameter_prefix,
+            )
+            if any(tok.startswith(tail) for tok in tag_prefixes) or (
+                tail.startswith(self.parameter_prefix) and ">" not in tail
+            ):
+                safe_end = lt_idx
+
+        if safe_end > 0 and raw_body[safe_end - 1] == "\n":
+            safe_end -= 1
+        return max(min_offset, safe_end)
 
     def _parameter_start_positions(
         self,
@@ -633,18 +734,20 @@ class Qwen3CoderToolParser(ToolParser):
         if self.json_closed and not self.in_function:
             # Check if this tool call has ended
             tool_ends = current_text.count(self.tool_call_end_token)
-            if tool_ends > self.current_tool_index:
+            if tool_ends > self._current_tool_block():
                 # This tool has ended, advance to next
                 self.current_tool_index += 1
                 self.header_sent = False
                 self.param_count = 0
+                self.in_param = False
+                self.param_raw_streamed = 0
                 self.json_started = False
                 self.json_closed = False
                 self.accumulated_params = {}
 
                 # Check if there are more tool calls
                 tool_starts = current_text.count(self.tool_call_start_token)
-                if self.current_tool_index >= tool_starts:
+                if self._current_tool_block() >= tool_starts:
                     # No more tool calls
                     self.is_tool_call_started = False
                 # Continue processing next tool
@@ -656,8 +759,10 @@ class Qwen3CoderToolParser(ToolParser):
             tool_start_candidates = [
                 pos
                 for pos in (
-                    current_text.find(self.tool_call_start_token),
-                    current_text.find(self.tool_call_prefix),
+                    current_text.find(
+                        self.tool_call_start_token, self.content_search_start
+                    ),
+                    current_text.find(self.tool_call_prefix, self.content_search_start),
                 )
                 if pos != -1
             ]
@@ -691,17 +796,20 @@ class Qwen3CoderToolParser(ToolParser):
                 # Normal content, no tool call
                 return DeltaMessage(content=delta_text)
 
+        return self._stream_current_tool_block(current_text)
+
+    def _stream_current_tool_block(self, current_text: str) -> DeltaMessage | None:
+        """Stream the progress of the <tool_call> block the parser is in."""
         # Check if we're between tool calls (waiting for next one)
         # Count tool calls we've seen vs processed
         tool_start_positions = self._tool_start_positions(current_text)
         tool_starts_count = len(tool_start_positions)
-        if self.current_tool_index >= tool_starts_count:
+        if self._current_tool_block() >= tool_starts_count:
             # We're past all tool calls, shouldn't be here
             return None
 
         # We're in a tool call, find the current tool call portion
-        # Need to find the correct tool call based on current_tool_index
-        tool_start_idx = tool_start_positions[self.current_tool_index]
+        tool_start_idx = tool_start_positions[self._current_tool_block()]
         # Find where this tool call ends (or current position if not ended yet)
         tool_end_idx = current_text.find(self.tool_call_end_token, tool_start_idx)
         if tool_end_idx == -1:
@@ -779,6 +887,10 @@ class Qwen3CoderToolParser(ToolParser):
                             )
                         ]
                     )
+            elif tool_end_idx != -1:
+                # Empty or malformed block: it closed without a function
+                # header, so no call will ever start in it.
+                return self._skip_tool_block(current_text, tool_end_idx)
             return None
 
         # We've sent header, now handle function body
@@ -815,6 +927,10 @@ class Qwen3CoderToolParser(ToolParser):
                         ]
                     )
                 self.streamed_args_for_tool[self.current_tool_index] += "{"
+                if self.current_tool_index < len(self.prev_tool_call_arr):
+                    self.prev_tool_call_arr[self.current_tool_index]["arguments"] = (
+                        self.streamed_args_for_tool[self.current_tool_index]
+                    )
                 return DeltaMessage(
                     tool_calls=[
                         DeltaToolCall(
@@ -829,15 +945,11 @@ class Qwen3CoderToolParser(ToolParser):
             )
             param_starts = self._parameter_start_positions(tool_text, param_config)
 
-            # Process ALL complete params in a loop (spec decode fix).
-            # With speculative decoding a single delta can deliver
-            # multiple complete parameters at once. The old single-pass
-            # code would process one and ``return None`` if the next was
-            # incomplete — skipping any already-complete params that
-            # preceded it. Using a loop with ``break`` instead ensures
-            # we emit every complete parameter before yielding control.
+            # Process complete params and incrementally stream schema-typed
+            # string parameters so large file/command payloads stream token-by-
+            # token instead of freezing SSE until </parameter>.
             json_fragments = []
-            while not self.in_param and self.param_count < len(param_starts):
+            while self.param_count < len(param_starts):
                 param_idx = param_starts[self.param_count]
                 param_start = param_idx + len(self.parameter_prefix)
                 remaining = tool_text[param_start:]
@@ -877,6 +989,39 @@ class Qwen3CoderToolParser(ToolParser):
                         # Recover a missing final close before function/tool end.
                         value_end = container_end
                     else:
+                        if self._is_streamable_string_param(
+                            current_param_name, param_config
+                        ):
+                            if len(tool_text) <= value_start:
+                                break
+                            body_start = value_start + (
+                                1 if tool_text[value_start] == "\n" else 0
+                            )
+                            raw_body = tool_text[body_start:]
+                            already = self.param_raw_streamed if self.in_param else 0
+                            safe_len = self._safe_streamable_string_len(
+                                raw_body, already
+                            )
+                            if not self.in_param:
+                                key_prefix = (
+                                    f'"{current_param_name}": "'
+                                    if self.param_count == 0
+                                    else f', "{current_param_name}": "'
+                                )
+                                escaped = json.dumps(
+                                    raw_body[:safe_len], ensure_ascii=False
+                                )[1:-1]
+                                json_fragments.append(key_prefix + escaped)
+                                self.in_param = True
+                                self.current_param_name = current_param_name
+                                self.param_raw_streamed = safe_len
+                            elif safe_len > self.param_raw_streamed:
+                                escaped = json.dumps(
+                                    raw_body[self.param_raw_streamed : safe_len],
+                                    ensure_ascii=False,
+                                )[1:-1]
+                                json_fragments.append(escaped)
+                                self.param_raw_streamed = safe_len
                         # Wait for structural lookahead. The current suffix may
                         # be literal </parameter> text inside a long value.
                         break
@@ -889,6 +1034,16 @@ class Qwen3CoderToolParser(ToolParser):
 
                 self.current_param_name = current_param_name
                 self.accumulated_params[current_param_name] = param_value
+
+                if self.in_param:
+                    tail_raw = param_value[self.param_raw_streamed :]
+                    escaped_tail = json.dumps(tail_raw, ensure_ascii=False)[1:-1]
+                    json_fragment = f'{escaped_tail}"'
+                    self.in_param = False
+                    self.param_raw_streamed = 0
+                    self.param_count += 1
+                    json_fragments.append(json_fragment)
+                    continue
 
                 converted_value = self._convert_param_value(
                     param_value,
@@ -912,6 +1067,10 @@ class Qwen3CoderToolParser(ToolParser):
 
                 if self.current_tool_index < len(self.streamed_args_for_tool):
                     self.streamed_args_for_tool[self.current_tool_index] += combined
+                    if self.current_tool_index < len(self.prev_tool_call_arr):
+                        self.prev_tool_call_arr[self.current_tool_index][
+                            "arguments"
+                        ] = self.streamed_args_for_tool[self.current_tool_index]
                 else:
                     logger.warning(
                         "streamed_args_for_tool out of sync: index=%d len=%d",

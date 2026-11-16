@@ -3,6 +3,7 @@
 
 import json
 from collections.abc import Generator
+from unittest.mock import MagicMock
 
 import pytest
 from openai.types.responses.function_tool import FunctionTool
@@ -1777,3 +1778,233 @@ def test_adjust_request_required_prefers_structural_tag(
     out = qwen3_tool_parser.adjust_request(req)
     assert out.structured_outputs is not None
     assert out.structured_outputs.structural_tag is not None
+
+
+_WEATHER_CALL = (
+    "<tool_call>\n<function=get_current_weather>\n<parameter=city>\nDallas\n"
+    "</parameter>\n<parameter=state>\nTX\n</parameter>\n</function>\n</tool_call>"
+)
+
+
+@pytest.mark.parametrize("tail", ["visible trailing content", _WEATHER_CALL])
+def test_buffered_empty_blocks_do_not_overflow_stack(sample_tools, tail):
+    tokenizer = MagicMock()
+    tokenizer.get_vocab.return_value = {"<tool_call>": 1, "</tool_call>": 2}
+    parser = Qwen3CoderToolParser(tokenizer, tools=sample_tools)
+    request = ChatCompletionRequest(
+        model="local", messages=[], tools=_as_chat_completion_tools(sample_tools)
+    )
+    previous = "<tool_call>"
+    current = "<tool_call></tool_call>" * 600 + tail
+    parser.extract_tool_calls_streaming("", previous, previous, [], [], [], request)
+    result = parser.extract_tool_calls_streaming(
+        previous, current, current[len(previous) :], [], [], [], request
+    )
+    assert result is not None
+    if tail == _WEATHER_CALL:
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].index == 0
+        assert result.tool_calls[0].function.name == "get_current_weather"
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "city": "Dallas",
+            "state": "TX",
+        }
+    else:
+        assert result.content == tail
+
+
+def _stream_content_and_calls(parser, tokenizer, model_output, request):
+    content = ""
+    calls: dict[int, dict[str, str]] = {}
+    for delta in stream_delta_message_generator(
+        parser, tokenizer, model_output, request
+    ):
+        content += delta.content or ""
+        for tool_call in delta.tool_calls or []:
+            call = calls.setdefault(tool_call.index, {"name": "", "arguments": ""})
+            if tool_call.function and tool_call.function.name:
+                call["name"] = tool_call.function.name
+            if tool_call.function and tool_call.function.arguments:
+                call["arguments"] += tool_call.function.arguments
+    return content, calls
+
+
+@pytest.mark.parametrize(
+    ("model_output", "expected_content"),
+    [
+        (
+            "<tool_call></tool_call>Content after empty tools.",
+            "Content after empty tools.",
+        ),
+        ('Before.<tool_call>{"name":</tool_call> After.', "Before. After."),
+    ],
+)
+def test_streaming_empty_tool_block_keeps_following_content(
+    qwen3_tool_parser, qwen3_tokenizer, model_output, expected_content
+):
+    """A block that closes without a function header must not swallow the
+    rest of the stream (non-streaming keeps the text as content)."""
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+
+    content, calls = _stream_content_and_calls(
+        qwen3_tool_parser, qwen3_tokenizer, model_output, request
+    )
+    assert content == expected_content
+    assert calls == {}
+
+    extracted = qwen3_tool_parser.extract_tool_calls(model_output, request=request)
+    assert not extracted.tools_called
+    assert extracted.content == model_output
+
+
+def test_streaming_empty_tool_block_before_call(qwen3_tool_parser, qwen3_tokenizer):
+    """A call after an empty block streams with index 0, as in non-streaming."""
+    model_output = "<tool_call></tool_call>\n" + _WEATHER_CALL
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+
+    content, calls = _stream_content_and_calls(
+        qwen3_tool_parser, qwen3_tokenizer, model_output, request
+    )
+    assert content == ""
+    assert list(calls) == [0]
+    assert calls[0]["name"] == "get_current_weather"
+    assert json.loads(calls[0]["arguments"]) == {"city": "Dallas", "state": "TX"}
+
+    extracted = qwen3_tool_parser.extract_tool_calls(model_output, request=request)
+    assert extracted.tools_called
+    assert [call.function.name for call in extracted.tool_calls] == [
+        "get_current_weather"
+    ]
+
+
+def test_streaming_empty_tool_block_in_multi_token_delta(qwen3_tool_parser):
+    """Speculative decoding can deliver the empty block and the text after it
+    in one delta; the text after the block must still arrive."""
+    from tests.tool_parsers.utils import run_tool_extraction_streaming
+
+    reconstructor = run_tool_extraction_streaming(
+        qwen3_tool_parser,
+        ["<tool_call></tool_call>Content after", " empty tools."],
+        ChatCompletionRequest(model=MODEL, messages=[]),
+        assert_one_tool_per_delta=False,
+    )
+
+    assert reconstructor.other_content == "Content after empty tools."
+    assert reconstructor.tool_calls == []
+
+
+@pytest.mark.parametrize(
+    ("call_body", "expected_arguments"),
+    [
+        ("", {}),
+        (
+            (
+                "<parameter=city>\nDallas\n</parameter>\n"
+                "<parameter=state>\nTX\n</parameter>\n"
+            ),
+            {"city": "Dallas", "state": "TX"},
+        ),
+    ],
+)
+def test_streaming_call_completed_in_delta_after_skipped_empty_block(
+    qwen3_tool_parser, call_body, expected_arguments
+):
+    """The empty block and the next call's header arrive in one delta, the
+    rest of that call in the next one, then only EOS follows: the call must
+    come out in the delta that skips the empty block (as in non-streaming)."""
+    from tests.tool_parsers.utils import run_tool_extraction_streaming
+
+    deltas = [
+        "<tool_call></tool_call>\n<tool_call>\n<function=get_current_weather>\n",
+        f"{call_body}</function>\n</tool_call>",
+    ]
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+
+    reconstructor = run_tool_extraction_streaming(
+        qwen3_tool_parser, deltas, request, assert_one_tool_per_delta=False
+    )
+    assert len(reconstructor.tool_calls) == 1
+    assert reconstructor.tool_calls[0].function.name == "get_current_weather"
+    assert (
+        json.loads(reconstructor.tool_calls[0].function.arguments) == expected_arguments
+    )
+
+    extracted = qwen3_tool_parser.extract_tool_calls("".join(deltas), request=request)
+    assert [call.function.name for call in extracted.tool_calls] == [
+        "get_current_weather"
+    ]
+    assert json.loads(extracted.tool_calls[0].function.arguments) == expected_arguments
+
+
+def test_streaming_string_parameter_emits_incremental_chunks_and_literal_tags(
+    qwen3_tokenizer,
+):
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                        "mode": {"type": "integer"},
+                    },
+                },
+            },
+        )
+    ]
+    code_body = (
+        "def render_xml(name: str) -> str:\n"
+        '    tag = "</parameter>"\n'
+        '    inline = "<parameter=fake>ok"\n'
+        "    if len(name) < 4:\n"
+        '        return f"{tag}:{inline}:{name}"\n'
+        '    return "\\n".join([name, tag, inline])'
+    )
+    model_output = (
+        "<tool_call>\n"
+        "<function=write_file>\n"
+        "<parameter=path>\n"
+        "src/xml_helper.py\n"
+        "</parameter>\n"
+        "<parameter=content>\n"
+        f"{code_body}\n"
+        "</parameter>\n"
+        "<parameter=mode>\n"
+        "420\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+
+    parser = Qwen3CoderToolParser(qwen3_tokenizer, tools=tools)
+    request = ChatCompletionRequest(model=MODEL, messages=[], tools=tools)
+
+    arg_chunks: list[str] = []
+    for delta_message in stream_delta_message_generator(
+        parser, qwen3_tokenizer, model_output, request
+    ):
+        if delta_message.tool_calls:
+            for tc in delta_message.tool_calls:
+                if tc.function and tc.function.arguments:
+                    arg_chunks.append(tc.function.arguments)
+
+    # Incremental streaming must emit many argument chunks while content streams,
+    # rather than holding the entire code payload until </parameter>.
+    assert len(arg_chunks) >= 10
+    streamed_json = "".join(arg_chunks)
+    parsed_stream = json.loads(streamed_json)
+    assert parsed_stream == {
+        "path": "src/xml_helper.py",
+        "content": code_body,
+        "mode": 420,
+    }
+    assert isinstance(parsed_stream["mode"], int)
+
+    non_stream = Qwen3CoderToolParser(qwen3_tokenizer, tools=tools).extract_tool_calls(
+        model_output, request=request
+    )
+    assert len(non_stream.tool_calls) == 1
+    assert json.loads(non_stream.tool_calls[0].function.arguments) == parsed_stream

@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch.distributed import ProcessGroup
+
+if TYPE_CHECKING:
+    from .custom_all_reduce import CustomAllreduce
 
 import vllm.envs as envs
 from vllm.config.execution_policy import communication_policy
@@ -22,11 +25,36 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from ..utils import StatelessProcessGroup
-from .base_device_communicator import DeviceCommunicatorBase
+from .base_device_communicator import _PYNCCL_ALLGATHER, DeviceCommunicatorBase
 from .collective_provider import CollectiveTrace
 
 logger = init_logger(__name__)
-_SM70_TP4_LONG_PREFILL_BUFFER_BYTES = 8192 * 5120 * 2
+
+_AR_ALLGATHER = envs.VLLM_V41_AR_ALLGATHER == "1"
+_LONG_PREFILL_FUSED_NORM_BUFFER_BYTES = 8192 * 5120 * 2
+_PYNCCL_GATHER_DTYPES = {
+    torch.int8,
+    torch.uint8,
+    torch.int32,
+    torch.int64,
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+}
+
+
+def _all_gather_existing_pynccl(input_, communicator, world_size, dim):
+    if not -input_.ndim <= dim < input_.ndim:
+        raise IndexError(f"Invalid all-gather dimension {dim} for {input_.ndim}D input")
+    dim %= input_.ndim
+    shape = input_.shape
+    input_ = input_.contiguous()
+    output = input_.new_empty((world_size, *shape))
+    communicator.all_gather(output, input_)
+    return output.movedim(0, dim).reshape(
+        shape[:dim] + (world_size * shape[dim],) + shape[dim + 1 :]
+    )
 
 
 # The all_reduce custom op is registered as out-of-place, so compiled graphs
@@ -54,6 +82,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_ranks,
             global_world_size,
         )
+        native_collective_device = current_platform.is_device_capability(
+            70, device_id=None if self.device is None else self.device.index
+        )
         self._policy = communication_policy()
         trace_enabled = capture_runtime_trace().tp_allreduce
         if "tp" not in unique_name:
@@ -62,23 +93,52 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_top1_custom_ar = False
             use_sm70_awq_mlp_down_tile_ar = False
             use_sm70_awq_mlp_down_tile_overlap = False
-            use_sm70_tp4_long_prefill_fused_norm = False
+            use_long_prefill_fused_norm = False
+            long_prefill_buffer_bytes = 8192 * 1024
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
         else:
+            from vllm.config import get_current_vllm_config_or_none
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
+            init_cfg = get_current_vllm_config_or_none()
             use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
-            use_top1_custom_ar = bool(
-                self._policy.top1_custom_ar
-            ) and current_platform.is_device_capability(70)
+            use_top1_custom_ar = (
+                bool(self._policy.top1_custom_ar) and native_collective_device
+            )
             use_sm70_awq_mlp_down_tile_ar = bool(self._policy.awq_tile_ar)
             use_sm70_awq_mlp_down_tile_overlap = bool(self._policy.awq_tile_overlap)
-            use_sm70_tp4_long_prefill_fused_norm = (
-                bool(self._policy.long_prefill_norm)
-                and self.world_size == 4
-                and current_platform.is_device_capability(70)
+            model_cfg = getattr(init_cfg, "model_config", None)
+            spec_cfg = getattr(init_cfg, "speculative_config", None)
+            par_cfg = getattr(init_cfg, "parallel_config", None)
+            auto_long_prefill_norm = bool(
+                native_collective_device
+                and use_custom_allreduce
+                and self.world_size in (2, 4)
+                and self._policy.sources.get("long_prefill_norm", "default")
+                == "default"
+                and model_cfg is not None
+                and getattr(model_cfg, "dtype", None) == torch.float16
+                and model_cfg.get_hidden_size() == 5120
+                and par_cfg is not None
+                and getattr(par_cfg, "pipeline_parallel_size", 1) == 1
+                and (spec_cfg is None or getattr(spec_cfg, "method", None) == "mtp")
             )
+            use_long_prefill_fused_norm = (
+                (bool(self._policy.long_prefill_norm) or auto_long_prefill_norm)
+                and self.world_size in (2, 4)
+                and native_collective_device
+            )
+            if use_long_prefill_fused_norm:
+                if bool(self._policy.long_prefill_norm):
+                    long_prefill_buffer_bytes = _LONG_PREFILL_FUSED_NORM_BUFFER_BYTES
+                else:
+                    # Deterministic 768-row tiling executes arbitrary prefill
+                    # token counts inside the baseline 8-MiB IPC staging window
+                    # without inflating per-GPU collective buffers to 80+80 MiB.
+                    long_prefill_buffer_bytes = 8192 * 1024
+            else:
+                long_prefill_buffer_bytes = 8192 * 1024
             use_torch_symm_mem = bool(self._policy.symm_mem)
             use_flashinfer_allreduce = bool(self._policy.flashinfer)
 
@@ -86,7 +146,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_top1_custom_ar = use_top1_custom_ar
         self.use_sm70_awq_mlp_down_tile_ar = use_sm70_awq_mlp_down_tile_ar
         self.use_sm70_awq_mlp_down_tile_overlap = use_sm70_awq_mlp_down_tile_overlap
-        self.use_sm70_tp4_long_prefill_fused_norm = use_sm70_tp4_long_prefill_fused_norm
+        self.use_sm70_tp4_long_prefill_fused_norm = use_long_prefill_fused_norm
         self.use_torch_symm_mem = use_torch_symm_mem
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self._collective_trace = CollectiveTrace(
@@ -149,7 +209,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             or use_top1_custom_ar
             or use_sm70_awq_mlp_down_tile_ar
             or use_sm70_awq_mlp_down_tile_overlap
-            or use_sm70_tp4_long_prefill_fused_norm
+            or use_long_prefill_fused_norm
         ) and self.world_size > 1:
             # Initialize a custom fast all-reduce implementation.
             # `use_top1_custom_ar` deliberately only provisions the IPC/signaling
@@ -163,11 +223,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     self.symm_mem_comm is not None and not self.symm_mem_comm.disabled
                 ),
                 max_size=(
-                    _SM70_TP4_LONG_PREFILL_BUFFER_BYTES
-                    if use_sm70_tp4_long_prefill_fused_norm
+                    long_prefill_buffer_bytes
+                    if use_long_prefill_fused_norm
                     else 8192 * 1024
                 ),
-                long_prefill_fusion_enabled=use_sm70_tp4_long_prefill_fused_norm,
+                long_prefill_fusion_enabled=use_long_prefill_fused_norm,
                 # Provisioned for the compact collectives although the user
                 # disabled custom all-reduce: do not trust the driver's P2P
                 # report alone. Some hosts report peer access whose direct
@@ -207,6 +267,30 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.hc_ll_comm = Sm70HcLLCommunicator(
             self.cpu_group, self.device, self.unique_name
         )
+        self._pynccl_strided_gather = native_collective_device
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+        if config is not None:
+            admitted = bool(
+                self._pynccl_strided_gather
+                and _PYNCCL_ALLGATHER
+                and self.pynccl_comm is not None
+                and not self.pynccl_comm.disabled
+            )
+            config.kernel_config.collective_kernel_selections[
+                "all_gather:" + self.unique_name
+            ] = {
+                "enabled": admitted,
+                "reason": None if admitted else "device_or_existing_pynccl_unavailable",
+                "operator": "pynccl_all_gather",
+                "scope": "collective_capability",
+                "runtime_guards": (
+                    "CUDA tensor on communicator device; NCCL-supported dtype"
+                ),
+                "dtypes": sorted(str(t) for t in _PYNCCL_GATHER_DTYPES),
+                "graph_safe": True,
+            }
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
 
@@ -342,6 +426,53 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        # VLLM_V41_AR_ALLGATHER=1 (default off): small all-gathers as one
+        # custom all-reduce of a zero-padded stack (exact: x + 0 == x). On a
+        # node-local TP group the push all-reduce costs tens of microseconds
+        # where NCCL's LL ring all-gather of a few hundred KiB costs hundreds.
+        ca = self.ca_comm
+        if (
+            _AR_ALLGATHER
+            and ca is not None
+            and not ca.disabled
+            and input_.is_cuda
+            and input_.is_contiguous()
+            and input_.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        ):
+            stacked = torch.zeros(
+                (self.world_size,) + tuple(input_.shape),
+                dtype=input_.dtype,
+                device=input_.device,
+            )
+            stacked[self.rank_in_group].copy_(input_)
+            if ca.should_custom_ar(stacked):
+                reduced = ca.custom_all_reduce(stacked)
+                if reduced is not None:
+                    if dim < 0:
+                        dim += input_.dim()
+                    size = input_.size()
+                    return reduced.movedim(0, dim).reshape(
+                        size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
+                    )
+        communicator = self.pynccl_comm
+        if (
+            _PYNCCL_ALLGATHER
+            and self._pynccl_strided_gather
+            and communicator is not None
+            and not communicator.disabled
+            and input_.is_cuda
+            and input_.device == communicator.device
+            and input_.dtype in _PYNCCL_GATHER_DTYPES
+            and -input_.ndim <= dim < input_.ndim
+        ):
+            # Reuse the communicator already initialized for all-reduce. A
+            # second lazy ProcessGroupNCCL communicator can exhaust small GPUs.
+            return _all_gather_existing_pynccl(
+                input_, communicator, self.world_size, dim
+            )
+        return super().all_gather(input_, dim)
+
     def all_reduce(self, input_):
         ring_out = self.ring_comm.all_reduce(input_)
         if ring_out is not None:
@@ -439,6 +570,147 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 return out
         return self.all_reduce(input_a + input_b)
 
+    def all_reduce_gemma_rms_norm(
+        self,
+        input_: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float,
+        allow_shard_residual: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ca_comm = self.ca_comm
+        if (
+            self.use_custom_allreduce
+            and ca_comm is not None
+            and ca_comm.can_all_reduce_gemma_rms_norm(input_, residual, weight)
+        ):
+            return ca_comm.all_reduce_gemma_rms_norm(input_, residual, weight, epsilon)
+        if (
+            self.use_custom_allreduce
+            and ca_comm is not None
+            and ca_comm.sm70_tp4_push_buffer_ptrs is not None
+            and ca_comm.can_sm70_tp4_all_reduce_gemma_rms_norm(input_, residual, weight)
+        ):
+            return ca_comm.sm70_tp4_all_reduce_gemma_rms_norm(
+                input_, residual, weight, epsilon
+            )
+        if (
+            allow_shard_residual
+            and self.use_custom_allreduce
+            and ca_comm is not None
+            and input_.ndim == 2
+            and input_.shape[0] >= 128
+            and ca_comm.long_prefill_output_ptrs is not None
+        ):
+            if ca_comm.can_sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
+                input_, residual, weight
+            ):
+                return ca_comm.sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
+                    input_, residual, weight, epsilon
+                )
+            tiled = self._try_tiled_long_prefill_gemma_rms_norm(
+                ca_comm, input_, residual, weight, epsilon
+            )
+            if tiled is not None:
+                return tiled
+        return self._fallback_gemma_rms_norm(
+            input_, residual, weight, epsilon, force_fp32_residual=False
+        )
+
+    def _fallback_gemma_rms_norm(
+        self,
+        input_: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float,
+        *,
+        force_fp32_residual: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from vllm.model_executor.layers.layernorm import (
+            _sm70_dflash2_gemma_fused_add_rms_norm,
+        )
+
+        res = (
+            residual.float()
+            if (force_fp32_residual and residual.dtype != torch.float32)
+            else residual
+        )
+        return _sm70_dflash2_gemma_fused_add_rms_norm(
+            self.all_reduce(input_), res, weight, epsilon
+        )
+
+    def _try_tiled_long_prefill_gemma_rms_norm(
+        self,
+        ca_comm: "CustomAllreduce",
+        input_: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            ca_comm.disabled
+            or self.world_size not in (2, 4)
+            or (ca_comm._IS_CAPTURING and torch.cuda.is_current_stream_capturing())
+            or not input_.is_cuda
+            or input_.dtype != torch.float16
+            or input_.ndim != 2
+            or input_.shape[1] != 5120
+            or residual.shape != input_.shape
+            or residual.dtype != torch.float32
+            or weight.ndim != 1
+            or weight.numel() != 5120
+            or weight.dtype not in (torch.float16, torch.float32)
+            or not input_.is_contiguous()
+            or not residual.is_contiguous()
+            or not weight.is_contiguous()
+            or not (input_.device == residual.device == weight.device)
+        ):
+            return None
+
+        row_bytes = 5120 * 2
+        max_rows = min(4096 * self.world_size, int(ca_comm.max_size) // row_bytes)
+        chunk_rows = (
+            (max_rows // 256) * 256
+            if max_rows >= 256
+            else (max_rows // self.world_size) * self.world_size
+        )
+        if chunk_rows < self.world_size:
+            return None
+
+        total_rows = int(input_.shape[0])
+        aligned_rows = (total_rows // self.world_size) * self.world_size
+        probe_end = min(aligned_rows, chunk_rows)
+        if probe_end <= 0 or not (
+            ca_comm.can_sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
+                input_[:probe_end], residual[:probe_end], weight
+            )
+        ):
+            return None
+
+        normalized_out = torch.empty_like(input_)
+        residual_out = torch.empty_like(residual, dtype=torch.float32)
+        for start in range(0, aligned_rows, chunk_rows):
+            end = min(start + chunk_rows, aligned_rows)
+            ca_comm.sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
+                input_[start:end],
+                residual[start:end],
+                weight,
+                epsilon,
+                normalized_out=normalized_out[start:end],
+                residual_out=residual_out[start:end],
+            )
+        if aligned_rows < total_rows:
+            norm_tail, res_tail = self.all_reduce_gemma_rms_norm(
+                input_[aligned_rows:],
+                residual[aligned_rows:],
+                weight,
+                epsilon,
+                allow_shard_residual=False,
+            )
+            normalized_out[aligned_rows:].copy_(norm_tail)
+            residual_out[aligned_rows:].copy_(res_tail)
+        return normalized_out, residual_out
+
     def sm70_tp2_all_reduce_gemma_rms_norm(
         self,
         input_: torch.Tensor,
@@ -455,49 +727,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 input_, residual, weight
             )
         ):
-            reduced = self.all_reduce(input_)
-            residual_out = reduced.float() + residual.float()
-            normalized_fp32 = torch.empty_like(residual_out)
-
-            from vllm import _custom_ops as ops
-
-            ops.rms_norm(
-                normalized_fp32,
-                residual_out,
-                weight.float() + 1.0,
-                epsilon,
+            return self._fallback_gemma_rms_norm(
+                input_, residual, weight, epsilon, force_fp32_residual=True
             )
-            return normalized_fp32.to(input_.dtype), residual_out
         return ca_comm.sm70_tp2_all_reduce_gemma_rms_norm(
             input_, residual, weight, epsilon
         )
 
-    def sm70_tp4_all_reduce_gemma_rms_norm(
-        self,
-        input_: torch.Tensor,
-        residual: torch.Tensor,
-        weight: torch.Tensor,
-        epsilon: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        ca_comm = self.ca_comm
-        if (
-            self.use_custom_allreduce
-            and ca_comm is not None
-            and ca_comm.sm70_tp4_push_buffer_ptrs is not None
-            # One to four eight-row verifier blocks take the push kernels.
-            and input_.shape[0] in (8, 16, 24, 32)
-            and ca_comm.can_sm70_tp4_all_reduce_gemma_rms_norm(input_, residual, weight)
-        ):
-            return ca_comm.sm70_tp4_all_reduce_gemma_rms_norm(
-                input_, residual, weight, epsilon
-            )
-        from vllm.model_executor.layers.layernorm import (
-            _sm70_dflash2_gemma_fused_add_rms_norm,
-        )
-
-        return _sm70_dflash2_gemma_fused_add_rms_norm(
-            self.all_reduce(input_), residual, weight, epsilon
-        )
+    # Historical graph entry remains an alias of the shared ordered boundary.
+    sm70_tp4_all_reduce_gemma_rms_norm = all_reduce_gemma_rms_norm
 
     def sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
         self,

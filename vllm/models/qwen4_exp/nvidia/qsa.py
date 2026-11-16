@@ -12,6 +12,7 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm.compilation.sm70_decode_graph import is_sm70_decode_graph_compiling
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -236,6 +237,11 @@ class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
         fast_build: bool = False,
     ) -> FlashAttentionMetadata:
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        metadata._qsa_query_start_loc_cpu = (  # type: ignore[attr-defined]
+            None
+            if common_attn_metadata.is_dummy_batch
+            else common_attn_metadata.query_start_loc_cpu
+        )
         if not self.replicated_draft:
             return metadata
         # Draft K/V owns the full global span on every DCP rank. The mixed
@@ -511,7 +517,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
     ) -> None:
         from vllm.distributed import get_dcp_group
 
-        from .ops.qsa import _qsa_output_gate, qsa_sparse_paged_attention
+        from .ops.qsa import (
+            _qsa_output_gate,
+            qsa_dcp_sparse_paged_attention_sm70_grouped_page4,
+            qsa_sparse_paged_attention,
+        )
         from .ops.qsa_dcp import (
             qsa_dcp_local_selection_width,
             qsa_localize_dcp_indices,
@@ -551,19 +561,37 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             layer.cp_kv_cache_interleave_size,
             local_indices.shape[1],
         )
-        qsa_sparse_paged_attention(
-            gathered_query,
-            key_cache,
-            value_cache,
-            local_indices[:, :local_width],
-            block_table,
-            token_to_req,
-            partial_output,
-            kv_cache_dtype=self.kv_cache_dtype,
-            k_scale=layer._k_scale_float,
-            v_scale=layer._v_scale_float,
-            lse=partial_lse,
-        )
+        # Prefill-sized batches use the grouped page4 route for their leading
+        # multiple of eight rows; decode batches and the rest stay on Triton.
+        grouped_rows = 0
+        if layer._sm70_qsa_dcp_grouped_page4:
+            grouped_rows = qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
+                gathered_query,
+                key_cache,
+                value_cache,
+                local_indices,
+                block_table,
+                token_to_req,
+                partial_output,
+                partial_lse,
+                self.kv_cache_dtype,
+                layer._k_scale_float,
+                layer._v_scale_float,
+            )
+        if grouped_rows < query.shape[0]:
+            qsa_sparse_paged_attention(
+                gathered_query[grouped_rows:],
+                key_cache,
+                value_cache,
+                local_indices[grouped_rows:, :local_width],
+                block_table,
+                token_to_req[grouped_rows:],
+                partial_output[grouped_rows:],
+                kv_cache_dtype=self.kv_cache_dtype,
+                k_scale=layer._k_scale_float,
+                v_scale=layer._v_scale_float,
+                lse=partial_lse[grouped_rows:],
+            )
         merged = cast(
             torch.Tensor,
             self.dcp_combine(
@@ -705,6 +733,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
 
         mm_config = model_config.multimodal_config
         text_only = mm_config is None or mm_config.language_model_only
+        self._text_only = text_only
         mrope_section = getattr(self.rotary_emb, "mrope_section", None)
         supports_mrope = bool(
             type(self.rotary_emb) is MRotaryEmbedding
@@ -840,6 +869,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and model_config.dtype == torch.float16
             and self.attn_output_gate
         )
+        self._sm70_qsa_host_prep = bool(
+            vllm_config.kernel_config.sm70_qsa_prep
+            and self.host_kv_enabled
+            and current_platform.is_device_capability(70)
+            and getattr(self.rotary_emb, "is_neox_style", False)
+            and self.head_dim == 256
+            and self.num_kv_heads == 1
+            and 1 <= self.num_heads <= 24
+            and model_config.dtype == torch.float16
+            and self.attn_output_gate
+        )
         speculative = vllm_config.speculative_config
         # Bucketed graphs are only replayed for uniform decode batches, whose
         # requests each hold exactly this many query tokens.
@@ -850,6 +890,30 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self._set_topk_indices_buffer(
             max_tokens=max_tokens,
             topk_indices_buffer=topk_indices_buffer,
+        )
+        from .ops import qsa as qsa_ops
+
+        self._sm70_qsa_dcp_grouped_page4_reason = (
+            qsa_ops.qsa_dcp_grouped_page4_config_reason(
+                sharded=self.qsa_dcp_sharded,
+                query_heads=(
+                    self.num_heads * parallel_config.decode_context_parallel_size
+                ),
+                kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                dtype=model_config.dtype,
+                kv_cache_dtype=self.kv_cache_dtype,
+                selection_width=self.topk_indices_buffer.shape[1],
+                max_rows=max_tokens,
+            )
+        )
+        self._sm70_qsa_dcp_grouped_page4 = (
+            self._sm70_qsa_dcp_grouped_page4_reason is None
+        )
+        qsa_ops.logger.info_once(
+            "SM70 QSA DCP grouped page4 capability: %s; row alignment, "
+            "batch size and tensor strides are checked at execution.",
+            self._sm70_qsa_dcp_grouped_page4_reason or "available",
         )
 
         self._round_cost_selection = None
@@ -973,6 +1037,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 device_reference=self.host_kv_device_reference,
                 direct_device=self.host_kv_direct_device,
                 is_speculative_draft=self.host_kv_is_draft,
+                resolve_rows=max(32, min(64, self.host_kv_decode_rows)),
                 hot_fp8=self.host_kv_hot_fp8,
             )
             if not self.host_kv_is_draft:
@@ -1094,10 +1159,43 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 plans = {}
                 if metadata is not None:
                     metadata._qsa_stage_plans = plans
-            plan_key = (state.page_size, state.blocks, state.history.dtype)
+            qsl_cpu = getattr(metadata, "_qsa_query_start_loc_cpu", None)
+            query_lens: list[int] | None = None
+            if (
+                qsl_cpu is not None
+                and not getattr(self, "qsa_dcp_sharded", False)
+                and not torch.cuda.is_current_stream_capturing()
+                and not qsl_cpu.is_cuda
+                and qsl_cpu.numel() == table.shape[0] + 1
+            ):
+                qsl_list = [int(v) for v in qsl_cpu.tolist()]
+                if qsl_list[0] == 0 and qsl_list[-1] == query.shape[0]:
+                    query_lens = [
+                        qsl_list[i + 1] - qsl_list[i] for i in range(table.shape[0])
+                    ]
+            host_key = (
+                "_host_inputs",
+                table.data_ptr(),
+                table.shape,
+                lengths.data_ptr(),
+                lengths.shape,
+            )
+            if host_key not in plans:
+                plans[host_key] = state.sync_stage_inputs(table, lengths)
+            host_inputs = plans[host_key]
+            plan_key = (
+                state.page_size,
+                state.blocks,
+                state.history.dtype,
+                query_lens is not None,
+            )
             if plan_key not in plans:
                 plans[plan_key] = state.stage_plan(
-                    table, lengths, self.host_kv_prefill_stage_tokens
+                    table,
+                    lengths,
+                    self.host_kv_prefill_stage_tokens,
+                    query_lens=query_lens,
+                    host_inputs=host_inputs,
                 )
             plan = plans[plan_key]
             # Target layers reuse the configured stage buffers. The previous
@@ -1116,15 +1214,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             if plan and pending is not None and pending[0] is plan:
                 torch.cuda.current_stream().wait_event(pending[1])
                 staged_pages = pending[2]
-            # One request: pages holding only this step's tokens are written
-            # into the stage buffer directly (write_staged) instead of being
-            # copied back from the host they were just written to.
+            # Pages holding only this step's tokens are written into the stage
+            # buffer directly (write_staged) instead of being copied back from
+            # the host they were just written to.
             new_kv = getattr(self, "_host_kv_new", None)
             self._host_kv_new: tuple[torch.Tensor, ...] | None = None
             upto = None
-            if plan and new_kv is not None and len(plan[4]) == 1:
-                old_tokens = max(0, plan[4][0] - query.shape[0])
-                upto = -(-old_tokens // state.page_size)
+            if (
+                plan
+                and new_kv is not None
+                and not getattr(self, "qsa_dcp_sharded", False)
+            ):
+                if len(plan) >= 7 and plan[6] is not None:
+                    upto = int(plan[6])
+                elif len(plan[4]) == 1:
+                    old_tokens = max(0, plan[4][0] - query.shape[0])
+                    upto = -(-old_tokens // state.page_size)
             staged = plan and state.stage_history(
                 table,
                 lengths,
@@ -1141,6 +1246,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     state.write_staged(
                         new_key, new_value, new_slots, plan, history, scales
                     )
+                if state.device_history_hot:
+                    state.warm_hot_staged(table, staged_table, history, scales, lengths)
                 gate_rows = gate.view_as(query) if gate is not None else None
                 if history.dtype == torch.uint8:
                     # One CTA per row over all its keys (tensor-core QK/PV,
@@ -1207,7 +1314,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 window_key = plan_key + ("windows",)
                 if window_key not in plans:
                     plans[window_key] = state.stage_window_plans(
-                        table, lengths, self.host_kv_prefill_stage_tokens
+                        table,
+                        lengths,
+                        self.host_kv_prefill_stage_tokens,
+                        host_inputs=host_inputs,
                     )
                 windows = plans[window_key]
                 if windows:
@@ -1409,9 +1519,51 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
         impl = cast(Qwen4ExpQSAFlashAttentionImpl, self.impl)
         if self.host_kv_enabled:
-            self.host_kv.write(key, value, main_metadata.slot_mapping)
-            # A staged prefill writes these rows into its stage buffer too.
-            self._host_kv_new = (key, value, main_metadata.slot_mapping)
+            if query.dim() == 2:
+                raw_qkv = query[:num_tokens]
+                prepared_q = raw_qkv.new_empty(
+                    (num_tokens, self.num_heads, self.head_dim)
+                )
+                prepared_k = raw_qkv.new_empty((num_tokens, 1, self.head_dim))
+                text_positions = positions[0] if positions.dim() == 2 else positions
+                pos_slice = text_positions[:num_tokens]
+                if not pos_slice.is_contiguous():
+                    pos_slice = pos_slice.contiguous()
+                slot_slice = main_metadata.slot_mapping[:num_tokens]
+                if not slot_slice.is_contiguous():
+                    slot_slice = slot_slice.contiguous()
+                state = self.host_kv
+                if num_tokens > 0:
+                    torch.ops.vllm_sm70_qsa_device.prep_write(
+                        raw_qkv,
+                        pos_slice,
+                        self.rotary_emb.cos_sin_cache,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        prepared_q,
+                        prepared_k,
+                        slot_slice,
+                        state.history,
+                        state.scales,
+                        state.tags,
+                        state.page_slots,
+                        state.hot_values,
+                        state.hot_scales if state.hot_fp8 else None,
+                        state.epoch,
+                    )
+                prepared_v = raw_qkv[
+                    :,
+                    self.q_size * 2 + self.kv_size : self.q_size * 2 + 2 * self.kv_size,
+                ].unsqueeze(1)
+                self._host_kv_new = (prepared_k, prepared_v, slot_slice)
+                query = prepared_q
+                key = prepared_k
+                value = prepared_v
+            else:
+                self.host_kv.write(key, value, main_metadata.slot_mapping)
+                # A staged prefill writes these rows into its stage buffer too.
+                self._host_kv_new = (key, value, main_metadata.slot_mapping)
         elif query.dim() == 2:
             # SM70 prep: raw qkv rows -> normalized/rotated query + cache write.
             key_cache, value_cache = self.kv_cache.unbind(1)
@@ -1477,13 +1629,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv, indexer_input = side(hidden_states)
         else:
             qkv, _ = self.qkv_proj(hidden_states)
-        if self._sm70_qsa_prep and num_tokens <= 32:
+
+        use_host_prep = self._sm70_qsa_host_prep and _sm70_qsa_host_prep_ready()
+        if (self._sm70_qsa_prep or use_host_prep) and (
+            is_sm70_decode_graph_compiling()
+            or (
+                not torch.compiler.is_compiling()
+                and num_tokens <= 64
+                and (not use_host_prep or self._text_only or positions.dim() == 1)
+            )
+        ):
             # Raw rows go to the attention op, which normalizes, rotates and
             # caches them in one launch; the gate stays strided in q_gate.
             q_gate = qkv[:, : self.q_size * 2].view(
                 num_tokens, self.num_heads, 2 * self.head_dim
             )
-            gate = q_gate[..., self.head_dim :].reshape(num_tokens, self.q_size)
+            gate = (
+                q_gate[..., self.head_dim :]
+                if use_host_prep
+                else q_gate[..., self.head_dim :].reshape(num_tokens, self.q_size)
+            )
             query = qkv
             key = value = qkv
             attn_output = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
@@ -1529,6 +1694,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if output is not None:
             output.copy_(projected_output)
         return projected_output
+
+
+@torch.compiler.assume_constant_result
+def _sm70_qsa_host_prep_ready() -> bool:
+    from vllm.diagnostics import diagnostic_channel
+
+    if diagnostic_channel("qsa_calibration").policy.directory:
+        return False
+    try:
+        import importlib
+
+        importlib.import_module("vllm._sm70_qsa_device_C")
+    except ImportError:
+        return False
+    ns = getattr(torch.ops, "vllm_sm70_qsa_device", None)
+    return ns is not None and hasattr(ns, "prep_write")
 
 
 def qwen4_exp_qsa_with_output(

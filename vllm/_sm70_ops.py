@@ -3,6 +3,7 @@
 """Compatibility entry point for the organized SM70 native bindings."""
 
 from vllm._sm70.auxiliary import (
+    qwen38_shared_down_gated_sm70_out,
     qwen38_shared_gate_exact_out,
     qwen38_shared_gate_sigmoid_mul_out,
     silu_and_mul_interleaved,
@@ -38,6 +39,7 @@ from vllm._sm70.common import (
     has_nvfp4_qpn_w13_swiglu_batch_dispatch,
     has_nvfp4_qwen38_w2_direct_reduce,
     has_nvfp4_qwen38_w13_fused_swiglu,
+    has_qwen38_shared_down_gated,
     has_qwen38_shared_gate_exact,
     has_qwen38_shared_gate_sigmoid_mul,
 )
@@ -55,6 +57,7 @@ from vllm._sm70.linear import (
     fp8_gemm_sm70_prefill_dispatch_out,
     fp8_gemm_sm70_prefill_prescaled_out,
     fp8_gemm_sm70_prescaled_m1_out,
+    fp8_qpn8_block_native_sm70_out,
     fp8_qpn8_dequantize_sm70_out,
     fp8_qpn8_dispatch_ba_split_sm70_out,
     fp8_qpn8_dispatch_sm70_out,
@@ -92,6 +95,7 @@ from vllm._sm70.linear import (
     sm70_f16_gemm_out,
     sm70_f16_prepare,
     sm70_gemm_export_cache,
+    sm70_gemm_freeze_tuning,
     sm70_gemm_import_cache,
     sm70_glm53_fp16_gemv_out,
     sm70_glm53_tp8_cublaslt_out,
@@ -166,6 +170,7 @@ __all__ = [
     "moe_permute_with_scratch",
     "moe_permute_metadata_with_scratch",
     "moe_unpermute",
+    "qwen38_shared_down_gated_sm70_out",
     "qwen38_shared_gate_exact_out",
     "qwen38_shared_gate_sigmoid_mul_out",
     "silu_and_mul_interleaved",
@@ -199,6 +204,7 @@ __all__ = [
     "has_nvfp4_qpn_w13_swiglu_batch_dispatch",
     "has_nvfp4_qwen38_w2_direct_reduce",
     "has_nvfp4_qwen38_w13_fused_swiglu",
+    "has_qwen38_shared_down_gated",
     "has_qwen38_shared_gate_exact",
     "has_qwen38_shared_gate_sigmoid_mul",
     "_register_qwen38_qpn8_out_fakes",
@@ -214,6 +220,7 @@ __all__ = [
     "fp8_gemm_sm70_prefill_dispatch_out",
     "fp8_gemm_sm70_prefill_prescaled_out",
     "fp8_gemm_sm70_prescaled_m1_out",
+    "fp8_qpn8_block_native_sm70_out",
     "fp8_qpn8_dequantize_sm70_out",
     "fp8_qpn8_dispatch_ba_split_sm70_out",
     "fp8_qpn8_dispatch_sm70_out",
@@ -251,6 +258,7 @@ __all__ = [
     "sm70_f16_gemm_out",
     "sm70_f16_prepare",
     "sm70_gemm_export_cache",
+    "sm70_gemm_freeze_tuning",
     "sm70_gemm_import_cache",
     "sm70_glm53_fp16_gemv_out",
     "sm70_glm53_tp8_cublaslt_out",

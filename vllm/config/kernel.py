@@ -254,6 +254,12 @@ class Sm70NvFp4Config(Sm70LinearCompatibility):
     """Captured native selectors/tuning; unused formats do not affect graph keys."""
     qpn4: bool | None = None
     """Retain the shape/model-qualified QPN4 provider."""
+    qpn4_lazy_dense_workspace: bool | None = None
+    """Auto uses native temporary scratch for eager, automatically profiled KV.
+
+    True forces temporary scratch; False forces the resident workspace.
+    Both paths retain load-time workspace admission and QPN4 qualification.
+    """
     dense_qpn2: bool = True
     """Allow native QPN2 with FP16 dense prefill on supported Turing workers."""
     qpn2: bool | None = None
@@ -262,6 +268,14 @@ class Sm70NvFp4Config(Sm70LinearCompatibility):
     """Enable the existing bounded QPN2 prefill dispatcher."""
     shared_weight: bool | None = None
     """Share packed codes with TurboMind instead of retaining a second copy."""
+    bundled_down_decode: bool = False
+    """Use adjacent QPN2 codes/scales for compatible local down projections.
+
+    Compact shared-weight routes use the common TurboMind packing and native
+    projection schedule without an extra weight copy. Separately qualified
+    native-layout routes can bundle their existing packing; other routes may
+    retain an additional bundled copy.
+    """
     shared_scales: bool | None = None
     """Allow compact scales when batch layouts and native ABI permit them."""
     prefill_min_m: int | None = None
@@ -274,13 +288,34 @@ class Sm70NvFp4Config(Sm70LinearCompatibility):
     loader_aliases: ClassVar[dict[str, str]] = SM70_LOADER_ALIASES["nvfp4"]
     input_aliases: ClassVar[tuple[str, ...]] = (*SM70_NVFP4_LINEAR_ALIASES.values(),)
 
-    def resolve(self, *, qualified: bool, active: bool = True) -> None:
+    def resolve(
+        self,
+        *,
+        qualified: bool,
+        active: bool = True,
+        enforce_eager: bool = False,
+        kv_cache_memory_bytes: int | None = None,
+    ) -> None:
         self.capture_inputs()
 
         self.active = self.active or active
         if self.resolved:
             return
         self.qualified = qualified
+        workspace_field = "qpn4_lazy_dense_workspace"
+        self.sources[workspace_field] = (
+            "configuration"
+            if self.qpn4_lazy_dense_workspace is not None
+            else "auto:eager-profile"
+            if enforce_eager and kv_cache_memory_bytes is None
+            else "auto:resident"
+        )
+        if self.qpn4_lazy_dense_workspace is None:
+            # Fixed KV budgets skip peak-memory deduction. Graph pools can
+            # retain temporary scratch, so auto keeps their resident contract.
+            self.qpn4_lazy_dense_workspace = (
+                enforce_eager and kv_cache_memory_bytes is None
+            )
         defaults = {
             "qpn2": qualified,
             "prefill": qualified,
@@ -532,12 +567,15 @@ class Sm70GgufConfig:
     """Host expert representation. ``shared_original`` uses one unsliced GGUF
     cold pool per local TP4 group, with a single native swap coordinator."""
 
-    expert_cache_offload_fraction: float = Field(default=0.30, gt=0.0, lt=1.0)
+    expert_cache_offload_fraction: float = Field(default=0.30, ge=0.0, lt=1.0)
     """Actual fraction of cold experts in ``shared_original`` mode. GPU spare
-    slots are additional capacity and do not reduce this fraction."""
+    slots are additional capacity and do not reduce this fraction. 0 (only with
+    ``expert_cache_spare_slots=0``) keeps every expert resident: no cold pool,
+    no swap coordinator and no decode resolve (PP2 stages)."""
 
-    expert_cache_spare_slots: int = Field(default=8, ge=1, le=64)
-    """Free GPU slots kept per layer so decode misses never wait on eviction."""
+    expert_cache_spare_slots: int = Field(default=8, ge=0, le=64)
+    """Free GPU slots kept per layer so decode misses never wait on eviction.
+    ``shared_original``: 0 exactly when ``expert_cache_offload_fraction`` is 0."""
 
     expert_cache_host_slack: float = Field(default=0.1, ge=0.0, le=1.0)
     """Extra host slots per layer, as a fraction of experts, that keep copies
@@ -640,11 +678,20 @@ class Sm70GgufConfig:
                 )
             if self.expert_cache_profile is not None:
                 raise ValueError("shared_original currently uses deterministic hot ids")
+            if (self.expert_cache_offload_fraction == 0) != (
+                self.expert_cache_spare_slots == 0
+            ):
+                raise ValueError(
+                    "A cold set of zero is expert_cache_offload_fraction=0 with "
+                    "expert_cache_spare_slots=0; any other offload needs spares"
+                )
             if (
                 self.expert_cache_prefill != "turbomind"
                 or self.expert_cache_prefill_prepare != "all"
             ):
                 raise ValueError("shared_original requires complete TurboMind prefill")
+        elif 0 < self.expert_cache_fraction < 1 and not self.expert_cache_spare_slots:
+            raise ValueError("The rank-local expert cache requires spare slots")
 
 
 @config
@@ -818,7 +865,7 @@ class KernelConfig:
     """Compute the GDN a/b and QSA indexer q/k FP16 projections inside the
     small-M GGUF input projection launch (packed dense_mv planes)."""
 
-    sm70_qsa_prep: bool = False
+    sm70_qsa_prep: bool | None = None
     """Fuse QSA q/k GemmaRMSNorm, partial NeoX RoPE and the FP16 K/V cache
     write into one SM70 launch for decode batches."""
 
@@ -832,7 +879,13 @@ class KernelConfig:
     per line). With ``sm70_draft_hot_vocab`` > 0, the draft keeps the first
     that many ranked ids, each rank reading its own vocabulary shard."""
 
-    sm70_draft_single_graph: bool = False
+    sm70_mtp_draft_qpn8: bool = True
+    """Requantize the Qwen3.5/3.8 native MTP drafter's decoder projections to
+    channel-QPN8 on SM70. Only draft proposals change; verification uses the
+    target's own weights. Measured on the 27B: 15.7 -> 15.1 ms per MTP4 round
+    with unchanged acceptance."""
+
+    sm70_draft_single_graph: bool | None = None
     """Capture all MTP draft decode steps, including their slot mappings and
     attention metadata, as one CUDA graph instead of one replay per step."""
     sm70_mtp_lossless_storage: bool = False
@@ -840,25 +893,42 @@ class KernelConfig:
     TP4. Preserve subnormals, signed zero and FP32 accumulation; reject weights
     outside the lossless representation instead of requantizing."""
 
-    sm70_mtp_q8_0_experts: bool = False
+    sm70_mtp_q8_0_experts: bool | None = None
     """Store MTP draft experts as GGUF Q8_0 (about half of FP16). Drafts only
     propose tokens, so this can change acceptance but never verified output."""
 
-    sm70_top1x: bool = False
+    sm70_top1x: bool | None = None
     """Exchange TP-local greedy (value, id) pairs in two direct-NVLink hops
     instead of an all-gather."""
 
-    sm70_greedy_verify: bool = False
+    sm70_mtp_refined_head: bool | None = None
+    """Use full-vocabulary NVFP4 draft proposals with original-weight reranking
+    on SM70 Qwen3.5/3.8 MTP. Each rank retains local candidates and about
+    0.18 GB of proposal weights on TP4. Materializing a quantized head adds
+    about 0.64 GB, while a dense FP16 head shares its existing storage.
+    Candidate screening can change draft acceptance."""
+
+    sm70_mtp_bounded_target_head: bool | None = None
+    """Use bounded FP8 vocabulary search for the dense FP16 target head on
+    SM70 Qwen3.5/3.8 MTP with up to eight rows. Score candidates with
+    original FP16 weights and execute a full-vocabulary device fallback for
+    inconclusive bounds. Additional search storage is about 0.32 GB per rank."""
+
+    sm70_greedy_verify: bool | None = None
     """Verify greedy MTP drafts from TP-local target argmax pairs instead of
-    gathering full-vocabulary logits for the rejection sampler."""
+    gathering full-vocabulary logits for the rejection sampler. By default,
+    enable this for the SM70 Qwen3.5/3.8 native MTP contract. Requests needing
+    penalties, logprobs, grammar masks or random sampling retain the dense path.
+    Explicit false keeps dense verification."""
 
-    sm70_sparse_target_sampling: bool = False
-    """Verify argmax drafts of top-k 20 sampled requests from TP-local target
+    sm70_sparse_target_sampling: bool | None = None
+    """Verify argmax drafts of top-k sampled requests from TP-local target
     candidates (merged global top-k) instead of full-vocabulary logits and the
-    dense sampler. Exact: requests with an ambiguous top-k/top-p cutoff fall
-    back to the full-vocabulary sampler."""
+    dense sampler. By default, enable this for the SM70 Qwen3.5/3.8 native MTP
+    contract. Exact: requests with an ambiguous top-k/top-p cutoff fall back to
+    the full-vocabulary sampler."""
 
-    sm70_sparse_target_reference_check: bool = True
+    sm70_sparse_target_reference_check: bool | None = None
     """With sparse target sampling, copy the candidates to the host each round
     and send requests with an ambiguous cutoff (score ties at top-k, a top-p
     boundary within rounding) to the full-vocabulary sampler, for bit-exact
@@ -869,7 +939,7 @@ class KernelConfig:
     sm70_gdn_verify: bool = False
     """Run single-request MTP GDN verification with the SM70 sequential CUDA
     recurrence instead of the Triton fused kernel."""
-    sm70_gdn_spec_replay: bool = False
+    sm70_gdn_spec_replay: bool | None = None
     """Commit speculative GDN states by replay (MTP on SM70).
 
     The native verifier reads each request's committed recurrent state,
@@ -882,17 +952,17 @@ class KernelConfig:
     def gdn_spec_replay(self) -> bool:
         """Platform-neutral view of ``sm70_gdn_spec_replay`` for generic GDN
         and Mamba layers."""
-        return self.sm70_gdn_spec_replay
+        return bool(self.sm70_gdn_spec_replay)
 
     sm70_round_cost_diagnostics: bool = False
     """Record bounded decode routing histories for a byte/instruction cost
     ledger. Extra diagnostic kernels invalidate latency measurements."""
 
-    sm70_hcx: bool = False
+    sm70_hcx: bool | None = None
     """Leave block outputs as TP partials and run all-reduce, HC combine/norm,
     HC down and HC up as one SM70 kernel for verification batches up to 8."""
 
-    sm70_hcx_local_schedule: bool = False
+    sm70_hcx_local_schedule: bool | None = None
     """Experimentally delay HC up-weight prefetch and distribute gate-mix for
     full-mesh TP4 HCX, including fused Q4_K/Q6_K output projection when its
     input normalization is already complete. Keeps the reference arithmetic
@@ -1014,9 +1084,18 @@ class KernelConfig:
     """Serve eligible CPU PLE requests from a native owner thread."""
     ple_draft_prefetch: bool = True
     """Read PLE table pages of drafted tokens into page cache while drafting."""
+    ple_prefill_early_request: bool = False
+    """Send prompt-only PLE batches from host token copies at scheduling time and
+    release mapped results right after their consumer copy, so the CPU worker
+    gathers the next prefill chunk while the GPU still runs the current one."""
     ple_row_cache_mib: int = Field(default=1536, ge=0)
     """Packed-row cache (MiB) for CPU-owned GGUF PLE: the native fast lane's
     cache when it serves requests, otherwise the mapped row reader's."""
+    ple_disk_prefetch_window_kib: int = Field(default=4096, ge=0)
+    """Page-cache read-ahead (KiB) the mapped row reader keeps ahead of its
+    copy, which walks the rows in address order; 0 copies without read-ahead.
+    Advising a whole long request up front let reclaim drop the pages under
+    memory pressure before the copy reached them."""
 
     ple_pinned_decode: bool = True
     """Admit calibrated packed PLE decode rows from rank-local pinned storage."""
@@ -1062,6 +1141,104 @@ class KernelConfig:
             return value.lower().replace("-", "_")
         return value
 
+    def prefer_speculative_runner(self, cfg) -> bool:
+        from vllm.model_executor.models.runtime_defaults import prefer_native_mtp_runner
+
+        return prefer_native_mtp_runner(cfg)
+
+    def _prefer_qwen4_sm70(self, cfg) -> bool:
+        import torch
+
+        from vllm.platforms import current_platform
+
+        model = getattr(cfg, "model_config", None)
+        text = getattr(model, "hf_text_config", None)
+        architectures = set(getattr(model, "architectures", ()) or ())
+        if not (
+            architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
+            and getattr(model, "dtype", None) == torch.float16
+            and not getattr(model, "enforce_eager", False)
+            and getattr(text, "hidden_size", None) == 2560
+            and getattr(text, "hc_count", None) == 4
+        ):
+            return False
+        try:
+            cap = current_platform.get_device_capability()
+        except Exception:
+            return False
+        return cap is not None and (cap.major, cap.minor) == (7, 0)
+
+    def resolve_speculative_defaults(self, cfg) -> None:
+        import torch
+
+        prefer = self.prefer_speculative_runner(cfg)
+        qwen4_sm70 = self._prefer_qwen4_sm70(cfg)
+        if self.sm70_qsa_prep is None:
+            self.sm70_qsa_prep = qwen4_sm70
+        if self.sm70_hcx is None:
+            self.sm70_hcx = bool(
+                qwen4_sm70
+                and not self.sm70_hcx_diagnostics
+                and getattr(cfg, "lora_config", None) is None
+            )
+        if self.sm70_hcx_local_schedule is None:
+            self.sm70_hcx_local_schedule = bool(self.sm70_hcx)
+        if self.sm70_top1x is None:
+            self.sm70_top1x = qwen4_sm70
+        if self.sm70_greedy_verify is None:
+            self.sm70_greedy_verify = prefer
+        if self.sm70_sparse_target_sampling is None:
+            self.sm70_sparse_target_sampling = prefer
+        if self.sm70_sparse_target_reference_check is None:
+            self.sm70_sparse_target_reference_check = not qwen4_sm70
+        if self.sm70_draft_single_graph is None:
+            self.sm70_draft_single_graph = prefer
+        if self.sm70_mtp_refined_head is None:
+            self.sm70_mtp_refined_head = prefer
+        if self.sm70_mtp_bounded_target_head is None:
+            self.sm70_mtp_bounded_target_head = prefer
+        if self.sm70_mtp_q8_0_experts is None:
+            spec = getattr(cfg, "speculative_config", None)
+            draft = getattr(spec, "draft_model_config", None)
+            draft_text = getattr(draft, "hf_text_config", None)
+            parallel = getattr(cfg, "parallel_config", None)
+            tp_size = max(int(getattr(parallel, "tensor_parallel_size", 1) or 1), 1)
+            hidden_size = int(getattr(draft_text, "hidden_size", 0) or 0)
+            moe_inter = int(getattr(draft_text, "moe_intermediate_size", 0) or 0)
+            self.sm70_mtp_q8_0_experts = bool(
+                prefer
+                and qwen4_sm70
+                and draft is not None
+                and getattr(draft, "dtype", None) == torch.float16
+                and getattr(spec, "mtp_expert_quantization", None) is None
+                and not self.sm70_mtp_lossless_storage
+                and not getattr(parallel, "enable_expert_parallel", False)
+                and int(getattr(parallel, "data_parallel_size", 1) or 1) == 1
+                and hidden_size > 0
+                and hidden_size % 32 == 0
+                and moe_inter > 0
+                and (moe_inter // tp_size) % 32 == 0
+            )
+        if self.sm70_gdn_spec_replay is None:
+            from vllm.model_executor.models.config import sm70_mtp_verifier_qualified
+
+            cache = getattr(cfg, "cache_config", None)
+            spec = getattr(cfg, "speculative_config", None)
+            self.sm70_gdn_spec_replay = bool(
+                prefer
+                and cache is not None
+                and getattr(cache, "mamba_cache_mode", None) == "align"
+                and getattr(cache, "mamba_ssm_cache_dtype", "auto")
+                in ("auto", "float32")
+                and spec is not None
+                and 0 < spec.num_speculative_state_tokens() < 8
+                and sm70_mtp_verifier_qualified(
+                    cfg.model_config,
+                    spec,
+                    cfg.parallel_config,
+                )
+            )
+
     def resolve_attention_history(self, cfg) -> bool:
         from vllm.models.qwen4_exp.common.kv_policy import resolve_qsa_host_kv
 
@@ -1070,7 +1247,7 @@ class KernelConfig:
     @property
     def capture_all_draft_steps(self) -> bool:
         """Policy consumed by the generic multistep draft graph manager."""
-        return self.sm70_draft_single_graph
+        return bool(self.sm70_draft_single_graph)
 
     def top1_exchange_callback(self):
         if not self.sm70_top1x:
@@ -1086,7 +1263,26 @@ class KernelConfig:
 
         return native_verifier()
 
-    def resolve_gdn(self, model_config, additional_config) -> None:
+    @staticmethod
+    def mtp_native_gdn_verify(
+        model_config, speculative_config=None, parallel_config=None
+    ) -> bool:
+        from vllm.model_executor.models.config import sm70_mtp_verifier_qualified
+        from vllm.platforms import current_platform
+
+        if not sm70_mtp_verifier_qualified(
+            model_config, speculative_config, parallel_config
+        ):
+            return False
+        return bool(current_platform.is_device_capability(70))
+
+    def resolve_gdn(
+        self,
+        model_config,
+        additional_config,
+        speculative_config=None,
+        parallel_config=None,
+    ) -> None:
         """Capture active GDN policy before worker serialization/cache hashing."""
         from vllm.model_executor.models.config import fla_schedule_family
 
@@ -1095,7 +1291,10 @@ class KernelConfig:
         if family == "gdn":
             self.gdn.resolve(
                 additional_config=additional_config,
-                native_verify=self.sm70_gdn_verify,
+                native_verify=self.sm70_gdn_verify
+                or self.mtp_native_gdn_verify(
+                    model_config, speculative_config, parallel_config
+                ),
             )
 
     sm70_marlin: Sm70NativeConfig = Field(default_factory=Sm70NativeConfig)
@@ -1138,6 +1337,8 @@ class KernelConfig:
             "sm70_marlin",  # Hash only when the provider is prepared.
             "sm70_gdn_verify",  # Compatibility input is represented by gdn policy.
             "sm70_runtime",  # Warmup does not alter compiled model computation.
+            "sm70_sparse_target_sampling",  # Sampler dispatch outside compiled forward.
+            "sm70_sparse_target_reference_check",  # Sampler dispatch outside forward.
             "ir_op_priority",  # handled separately below
             "linear_kernel_selections",
             "collective_kernel_selections",
@@ -1153,8 +1354,10 @@ class KernelConfig:
             "ple_input_preparations",
             "ple_disk_row_gather",  # CPU-only I/O; no compiled model change
             "ple_row_cache_mib",  # CPU-only reuse of bit-identical rows
+            "ple_disk_prefetch_window_kib",  # Page-cache advice; same rows
             "ple_draft_prefetch",  # Page-cache readahead; results unchanged
             "ple_fast_lane",  # Same packed rows through a native owner thread
+            "ple_prefill_early_request",  # Request timing only; same rows
             "ple_disk_row_readers",
             "qsa_auto_e4m3_reason",
             "qsa_host_kv_reason",
@@ -1312,6 +1515,39 @@ class KernelConfig:
             "Final IR op priority after setting platform defaults: %s",
             self.ir_op_priority,
         )
+
+    def resolve_fp8_verifier_defaults(
+        self,
+        *,
+        model_quantization: str | None,
+        speculative_config: Any,
+        qualification: dict[str, Any],
+        use_native_block_prefill: bool,
+    ) -> None:
+        if speculative_config is not None:
+            policy = speculative_config.sm70_dflash2
+            policy.resolve(**qualification)
+            if (
+                model_quantization in ("fp8", "compressed-tensors")
+                and self.sm70_fp8.qpn8 is None
+                and (
+                    policy.qualified
+                    or qualification.get("mtp_qualified", False)
+                    or "target_fp8_qpn8" in policy.explicit_fields
+                )
+            ):
+                self.sm70_fp8.qpn8 = policy.target_fp8_qpn8
+        if model_quantization in ("fp8", "compressed-tensors"):
+            import torch
+
+            if (
+                use_native_block_prefill
+                and self.sm70_fp8.block_qpn8_volta_turbomind_prefill is None
+                and hasattr(torch.ops._C, "fp8_qpn8_block_native_sm70_out")
+            ):
+                self.sm70_fp8.block_qpn8_volta_turbomind_prefill = False
+            # Resolve after the per-engine verifier defaults.
+            self.sm70_fp8.resolve()
 
 
 def capture_sm70_fp8_linear_config() -> Sm70Fp8Config:

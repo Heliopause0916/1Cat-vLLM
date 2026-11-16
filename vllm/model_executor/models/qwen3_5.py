@@ -43,7 +43,6 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
-    _is_dflash2_spec_config,
     _qwen_gdn_run_recurrent_core,
     _resolve_qwen_gdn_kv_cache_args,
     _sm70_compile_graph_slice_dim,
@@ -173,11 +172,16 @@ def _can_implement_sm70_combined_gdn_split(
     ba_size: int,
 ) -> tuple[bool, str | None]:
     """The measured copy schedule depends on local tails, not model width or TP."""
-    if num_tokens != 8:
+    if num_tokens <= 0:
         return False, "query_rows"
     if dtype != torch.float16:
         return False, "dtype"
-    if (qkv_size, z_size, ba_size) != (2560, 1536, 12):
+    if (
+        ba_size <= 0
+        or z_size != ba_size * 128
+        or qkv_size * 3 != z_size * 5
+        or triton.next_power_of_2(z_size) > 65536
+    ):
         return False, "local_tail_layout"
     return True, None
 
@@ -370,6 +374,27 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
         self.use_split_input_projections = _uses_split_gdn_input_projections(
             self.quant_config
         )
+        if (
+            self.use_split_input_projections
+            and self.quant_config is not None
+            and self.quant_config.get_name()
+            in {"compressed-tensors", "fp8", "modelopt_fp4"}
+        ):
+            from vllm.config import get_current_vllm_config_or_none
+            from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+            cfg = get_current_vllm_config_or_none()
+            qpn8_allowed = cfg is None or cfg.kernel_config.sm70_fp8.qpn8 is not False
+            if qpn8_allowed:
+                for proj in (self.in_proj_qkvz, self.out_proj):
+                    if (
+                        isinstance(
+                            getattr(proj, "quant_method", None),
+                            UnquantizedLinearMethod,
+                        )
+                        and getattr(proj, "bias", None) is None
+                    ):
+                        proj._sm70_gdn_mixed_qpn8 = True
 
     def create_qkvz_proj(
         self,
@@ -533,7 +558,7 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                     ba_size,
                 )
                 logger.info_once(
-                    "SM70 DFlash2 combined QKVZBA q8 split route hit.",
+                    "SM70 short-window combined QKVZBA split route hit.",
                     scope="local",
                 )
             else:
@@ -587,10 +612,8 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         self.layer_idx = extract_layer_index(prefix)
         self.sm70_dflash2_direct_attention_output = bool(
             current_platform.is_device_capability(70)
-            and _is_dflash2_spec_config(vllm_config)
             and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
             and model_config.dtype == torch.float16
-            and model_config.quantization in ("compressed-tensors", "gguf")
             and config.hidden_size == 5120
             and config.model_type == "qwen3_5_text"
         )
@@ -987,6 +1010,8 @@ class Qwen3_5ForCausalLMBase(
         "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
         "in_proj_ba": ["in_proj_b", "in_proj_a"],
     }
+    # Maps PEFT lm_head LoRA targets onto vLLM embedding wrappers.
+    embedding_modules = {"lm_head": "output_embeddings"}
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         config = vllm_config.model_config.hf_text_config
@@ -1023,6 +1048,7 @@ class Qwen3_5ForCausalLMBase(
             self.lm_head = PPMissingLayer()
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self._sm70_target_head: nn.Module | None = None
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -1071,8 +1097,20 @@ class Qwen3_5ForCausalLMBase(
         positions = torch.arange(len(input_tokens), dtype=torch.long, device="cpu")
         return positions.unsqueeze(0).expand(3, -1), 0
 
+    def prepare_loaded_linear_weights(self) -> None:
+        self._sm70_target_head = None
+        if self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
+            from vllm.model_executor.models.qwen3_5_mtp_bounded_head import (
+                prepare_mtp_bounded_target_head,
+            )
+
+            self._sm70_target_head = prepare_mtp_bounded_target_head(
+                self.lm_head, self.vllm_config
+            )
+
     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+        head = self._sm70_target_head or self.lm_head
+        return self.logits_processor.get_top_tokens(head, hidden_states)
 
     def get_topk_tokens_and_logits(
         self,
@@ -1281,6 +1319,9 @@ class Qwen3_5ForConditionalGeneration(
 
     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_top_tokens(hidden_states)
+
+    def prepare_loaded_linear_weights(self) -> None:
+        self.language_model.prepare_loaded_linear_weights()
 
     def get_topk_tokens_and_logits(
         self,

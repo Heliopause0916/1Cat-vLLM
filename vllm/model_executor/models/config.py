@@ -146,10 +146,32 @@ def sm70_dflash2_nvfp4_qualified(vllm_config: "VllmConfig") -> bool:
     selector = (
         int(dflash.get("selector_top_k", 0) or 0) if isinstance(dflash, Mapping) else 0
     )
+    steps = int(getattr(spec, "num_speculative_tokens", 0) or 0)
+    method = getattr(spec, "method", None)
+    # Native MTP and non-speculative forward passes verify/decode through the
+    # same NVFP4 projections as DFlash2's target; local K/N and capability
+    # checks remain inside Qpn2NvFp4LinearKernel.
+    model = getattr(vllm_config, "model_config", None)
+    architectures = set(getattr(model, "architectures", ()) or ())
+    non_spec_model = bool(
+        spec is None
+        and model is not None
+        and architectures
+        & {
+            "Qwen3_5ForCausalLM",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+        }
+        and str(getattr(model, "dtype", "")) in ("torch.float16", "float16")
+    )
+    workload = (
+        (method == "dflash" and steps == 7 and selector == 16)
+        or (method == "mtp" and 1 <= steps <= 7)
+        or non_spec_model
+    )
     return bool(
-        getattr(spec, "method", None) == "dflash"
-        and int(getattr(spec, "num_speculative_tokens", 0) or 0) == 7
-        and selector == 16
+        workload
         and parallel.pipeline_parallel_size == 1
         and not parallel.enable_dbo
         and int(parallel.ubatch_size or 0) <= 1
@@ -164,6 +186,7 @@ def sm70_nvfp4_projection_qualified(prefix: str) -> bool:
     """
     return prefix.rsplit(".", 1)[-1] in {
         "in_proj_qkvz",
+        "in_proj_qkvzba",
         "qkv_proj",
         "out_proj",
         "o_proj",
@@ -938,6 +961,51 @@ def sm70_dflash2_verifier_qualified(
         and getattr(speculative_config, "method", None) == "dflash"
         and int(getattr(speculative_config, "num_speculative_tokens", 0) or 0) == 7
         and selector_top_k == 16
+        and getattr(parallel_config, "pipeline_parallel_size", 0) == 1
+        and not getattr(parallel_config, "enable_dbo", False)
+        and int(getattr(parallel_config, "ubatch_size", 0) or 0) <= 1
+    )
+
+
+def sm70_mtp_verifier_qualified(
+    model_config: Any,
+    speculative_config: Any,
+    parallel_config: Any,
+) -> bool:
+    """Admit Qwen3.5/3.8 and Qwen4Exp native MTP targets to shared verifier routes.
+
+    Covers both the 5120-wide GQA (Qwen3.5/3.8) and 2560-wide QSA/GDN (Qwen4Exp)
+    backbones verifying one to seven drafts at a time across TP degrees; local
+    operators independently check shard shapes and capabilities.
+    """
+    import torch
+
+    if any(c is None for c in (model_config, speculative_config, parallel_config)):
+        return False
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    architectures = set(getattr(model_config, "architectures", ()) or ())
+    steps = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+    is_qwen3_5_mtp = bool(
+        architectures & {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
+        and getattr(hf_text_config, "hidden_size", None) == 5120
+        and getattr(hf_text_config, "num_attention_heads", None) == 24
+        and getattr(hf_text_config, "num_key_value_heads", None) == 4
+        and getattr(hf_text_config, "head_dim", None) == 256
+    )
+    is_qwen4_exp_mtp = bool(
+        architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
+        and getattr(hf_text_config, "hidden_size", None) == 2560
+        and getattr(hf_text_config, "num_attention_heads", None) == 24
+        and getattr(hf_text_config, "num_key_value_heads", None) in (1, 2)
+        and getattr(hf_text_config, "head_dim", None) == 256
+        and getattr(hf_text_config, "linear_key_head_dim", None) == 128
+        and getattr(hf_text_config, "linear_value_head_dim", None) == 128
+    )
+    return bool(
+        (is_qwen3_5_mtp or is_qwen4_exp_mtp)
+        and getattr(model_config, "dtype", None) == torch.float16
+        and getattr(speculative_config, "method", None) == "mtp"
+        and 1 <= steps <= 7
         and getattr(parallel_config, "pipeline_parallel_size", 0) == 1
         and not getattr(parallel_config, "enable_dbo", False)
         and int(getattr(parallel_config, "ubatch_size", 0) or 0) <= 1

@@ -332,6 +332,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # ParallelLMHead does not inherit LinearBase. Bind the same per-layer
+        # snapshots once during preparation, before any provider can return.
+        if not hasattr(layer, "_layer_execution_policy"):
+            layer._layer_execution_policy = layer_policy()
+        if not hasattr(layer, "_layer_trace"):
+            layer._layer_trace = capture_runtime_trace()
         if current_platform.is_cpu():
             from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
 
@@ -389,33 +395,59 @@ class UnquantizedLinearMethod(LinearMethodBase):
             ),
         )
 
+    def supports_direct_output(self, layer: torch.nn.Module) -> bool:
+        return bool(getattr(layer, "_direct_output_ready", False))
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if output is None:
+            return self.apply(layer, x, bias)
+        return self._apply_impl(layer, x, bias, output=output)
+
     def apply(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from vllm.model_executor.layers.quantization.sm70_dflash2_fp8 import (
-            apply_dflash2_fp8_m8,
-        )
+        return self._apply_impl(layer, x, bias)
 
-        draft_fp8 = apply_dflash2_fp8_m8(layer, x, bias)
-        if draft_fp8 is not None:
-            return draft_fp8
-        from vllm.model_executor.layers.quantization.sm70_dflash2_fp16 import (
-            apply_dflash2_fp16_m8,
-        )
+    def _apply_impl(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if output is None:
+            from vllm.model_executor.layers.quantization.sm70_dflash2_fp8 import (
+                apply_dflash2_fp8_m8,
+            )
 
-        draft_m8 = apply_dflash2_fp16_m8(layer, x, bias)
-        if draft_m8 is not None:
-            return draft_m8
+            draft_fp8 = apply_dflash2_fp8_m8(layer, x, bias)
+            if draft_fp8 is not None:
+                return draft_fp8
+            from vllm.model_executor.layers.quantization.sm70_dflash2_fp16 import (
+                apply_dflash2_fp16_m8,
+            )
+
+            draft_m8 = apply_dflash2_fp16_m8(layer, x, bias)
+            if draft_m8 is not None:
+                return draft_m8
         from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
             maybe_apply_online_qpn8,
         )
 
-        online_qpn8_out = maybe_apply_online_qpn8(layer, x, bias)
+        online_qpn8_out = maybe_apply_online_qpn8(layer, x, bias, output=output)
         if online_qpn8_out is not None:
             return online_qpn8_out
+        if output is not None:
+            raise ValueError("Direct output requires a prepared direct-output layer")
         sm70_out = _maybe_sm70_dense_forward(layer, x, bias)
         if sm70_out is not None:
             return sm70_out
@@ -438,6 +470,16 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 envs.VLLM_BATCH_INVARIANT,
             )
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
+
+    def apply_fused_silu_and_mul(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+    ) -> torch.Tensor | None:
+        hook = getattr(layer, "_unquantized_fused_silu_and_mul", None)
+        if hook is None:
+            return None
+        return hook(layer, x)
 
 
 class LinearBase(PluggableLayer):
