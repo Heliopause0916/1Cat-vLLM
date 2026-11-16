@@ -760,7 +760,6 @@ class OpenAIServingChat(OpenAIServing):
         last_res: RequestOutput | None = None
         try:
             async for res in result_generator:
-                last_res = res
                 if res.prompt_token_ids is not None:
                     num_prompt_tokens = len(res.prompt_token_ids)
                     if res.encoder_prompt_token_ids is not None:
@@ -769,6 +768,7 @@ class OpenAIServingChat(OpenAIServing):
                 if res is STREAM_KEEPALIVE:
                     yield ": keepalive\n\n"
                     continue
+                last_res = res
 
                 # We need to do it here, because if there are exceptions in
                 # the result_generator, it needs to be sent as the FIRST
