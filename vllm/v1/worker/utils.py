@@ -194,31 +194,6 @@ def allocate_host_kv_cache_pool(
     return tensors
 
 
-def _resolve_zeroer_kernel_layout(
-    spec: AttentionSpec,
-    group_kernel_block_size: int,
-) -> tuple[int, int]:
-    """Return the physical kernel block size and virtual-block ratio.
-
-    Compressed attention specs store fewer rows than their logical scheduler
-    block size. Their cache view is shaped with ``storage_block_size`` as one
-    physical page, so zeroing must mirror that layout instead of multiplying
-    the page span by the logical compression ratio a second time.
-    """
-    storage_block_size = spec.storage_block_size
-    kernel_block_size = (
-        storage_block_size
-        if storage_block_size != spec.block_size
-        else group_kernel_block_size
-    )
-    if storage_block_size % kernel_block_size:
-        raise ValueError(
-            "KV storage block size must be divisible by its kernel block size: "
-            f"{storage_block_size} vs {kernel_block_size}."
-        )
-    return kernel_block_size, storage_block_size // kernel_block_size
-
-
 def compressed_kernel_block_size(spec: AttentionSpec) -> int:
     storage = spec.storage_block_size
     max_page = max(PAGED_MQA_PAGE_SIZES)
@@ -226,6 +201,48 @@ def compressed_kernel_block_size(spec: AttentionSpec) -> int:
     if storage <= max_page:
         return storage
     return max_page if storage % max_page == 0 else min_page
+
+
+def kv_cache_view_page_rows(
+    spec: AttentionSpec,
+    group_kernel_block_size: int,
+    backend: type[AttentionBackend],
+) -> int:
+    """Return the rows per page of the cache view the runner builds for a group.
+
+    Single source of truth for the view layout: the V1/V2 runners shape the
+    view with it, the metadata builder derives its spec from it and the KV
+    block zeroer derives its block span from it. Compressed specs store fewer
+    rows than their scheduler block. Backends with a physical block table
+    address the whole storage block as one page; paged-MQA indexers consume
+    smaller virtual pages inside it. Everything else follows the group's
+    kernel block size.
+    """
+    if spec.storage_block_size == spec.block_size:
+        return group_kernel_block_size
+    if backend.get_builder_cls().uses_physical_block_table:
+        return spec.storage_block_size
+    return compressed_kernel_block_size(spec)
+
+
+def _resolve_zeroer_kernel_layout(
+    spec: AttentionSpec,
+    group_kernel_block_size: int,
+    backend: type[AttentionBackend],
+) -> tuple[int, int]:
+    """Return the cache view's page rows and the pages per storage block.
+
+    One storage block spans ``ratio`` view pages, so the zeroer must clear all
+    of them (a block id addresses a storage block, not one virtual page).
+    """
+    page_rows = kv_cache_view_page_rows(spec, group_kernel_block_size, backend)
+    storage_block_size = spec.storage_block_size
+    if storage_block_size % page_rows:
+        raise ValueError(
+            "KV storage block size must be divisible by its kernel block size: "
+            f"{storage_block_size} vs {page_rows}."
+        )
+    return page_rows, storage_block_size // page_rows
 
 
 def _infer_segment_block_strides(
@@ -477,6 +494,7 @@ class KVBlockZeroer:
             | None
         ) = None
         self._host_union_group_mask: int = 0
+        self._host_kv_owners: list[tuple[Any, int, int]] = []
 
     def init_meta(
         self,
@@ -524,6 +542,8 @@ class KVBlockZeroer:
         hot_pages_per_block: list[int] = []
         hot_num_blocks: list[int] = []
         hot_group_masks: list[int] = []
+        host_kv_seen: dict[int, int] = {}
+        host_kv_owners: list[tuple[Any, int, int]] = []
 
         def add_segment(
             address: int, page_size_el: int, num_blocks: int, gid: int
@@ -596,7 +616,7 @@ class KVBlockZeroer:
             kv: torch.Tensor,
             group_kbs: int,
         ) -> list[tuple[int, int, int, int]]:
-            kernel_bs, ratio = _resolve_zeroer_kernel_layout(spec, group_kbs)
+            kernel_bs, ratio = _resolve_zeroer_kernel_layout(spec, group_kbs, backend)
             block_dim = backend.get_kv_cache_block_dim(
                 kernel_bs,
                 spec.num_kv_heads,
@@ -648,6 +668,19 @@ class KVBlockZeroer:
                             host_ratio = spec.storage_block_size // host_page_size
                         assert int(host_kv.blocks) % host_ratio == 0
                         host_num_blocks = int(host_kv.blocks) // host_ratio
+                        hkv_key = id(host_kv)
+                        if (hkv_idx := host_kv_seen.get(hkv_key)) is not None:
+                            prev_hkv, prev_ratio, prev_mask = host_kv_owners[hkv_idx]
+                            host_kv_owners[hkv_idx] = (
+                                prev_hkv,
+                                max(prev_ratio, host_ratio),
+                                _merge_group_bitmask(prev_mask, gid),
+                            )
+                        else:
+                            host_kv_seen[hkv_key] = len(host_kv_owners)
+                            host_kv_owners.append(
+                                (host_kv, host_ratio, _group_bitmask(gid))
+                            )
                         hist = host_kv.history
                         if isinstance(hist, torch.Tensor) and hist.is_cuda:
                             hist_bytes = (
@@ -780,6 +813,7 @@ class KVBlockZeroer:
             )
         else:
             self._hot_inv_meta = None
+        self._host_kv_owners = host_kv_owners
 
         logger.info(
             "KV block zeroer: %d segments, %.1f MiB per block (skipped %d "
@@ -895,7 +929,11 @@ class KVBlockZeroer:
                 BLOCK_SIZE=blk_size,
             )
 
-        if self._host_copy_meta is None and self._hot_inv_meta is None:
+        if (
+            self._host_copy_meta is None
+            and self._hot_inv_meta is None
+            and not self._host_kv_owners
+        ):
             return
 
         if has_groups and group_ids is not None and self._host_union_group_mask >= 0:
@@ -906,6 +944,7 @@ class KVBlockZeroer:
             ]
             if not filtered:
                 return
+            host_pairs_with_groups = filtered
             h_src = async_tensor_h2d(
                 [p[0] for p, _ in filtered],
                 dtype=torch.int64,
@@ -927,9 +966,38 @@ class KVBlockZeroer:
             n_host_pairs = len(filtered)
             h_has_groups = True
         else:
+            host_pairs_with_groups = (
+                list(zip(pairs, group_ids))
+                if has_groups and group_ids is not None
+                else [(p, -1) for p in pairs]
+            )
             h_src, h_dst, h_grp = src, dst, grp
             n_host_pairs = len(pairs)
             h_has_groups = has_groups
+
+        if self._host_kv_owners:
+            # Ensure any pending async D2H persistence has landed in host
+            # history before copying from source blocks, and invalidate cached
+            # GPU copies of overwritten destination blocks so subsequent
+            # staged prefills never read stale pages from another request.
+            for host_kv, host_ratio, gmask in self._host_kv_owners:
+                dst_phys_blocks: list[int] = []
+                for (_, dst_blk), gid in host_pairs_with_groups:
+                    if (
+                        not h_has_groups
+                        or gmask < 0
+                        or gid < 0
+                        or gid >= 62
+                        or ((gmask >> gid) & 1) != 0
+                    ):
+                        base = int(dst_blk) * host_ratio
+                        for r in range(host_ratio):
+                            dst_phys_blocks.append(base + r)
+                if dst_phys_blocks:
+                    if hasattr(host_kv, "sync_pending_d2h"):
+                        host_kv.sync_pending_d2h()
+                    if hasattr(host_kv, "invalidate_gpu_page_cache"):
+                        host_kv.invalidate_gpu_page_cache(dst_phys_blocks)
 
         if self._host_copy_meta is not None:
             (
@@ -1061,7 +1129,10 @@ class AttentionGroup:
                 self.kv_cache_spec.block_size // self.kv_cache_spec.storage_block_size
             )
             kv_cache_spec_builder = self.kv_cache_spec.copy_with_new_block_size(
-                compressed_kernel_block_size(self.kv_cache_spec) * compress_ratio
+                kv_cache_view_page_rows(
+                    self.kv_cache_spec, kernel_block_size, self.backend
+                )
+                * compress_ratio
             )
         else:
             kv_cache_spec_builder = self.kv_cache_spec.copy_with_new_block_size(

@@ -241,7 +241,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.is_last_pp_rank:
                 self.speculator = init_speculator(self.vllm_config, self.device)
 
-            if self.speculative_config.method in ("eagle3", "dflash"):
+            if self.speculative_config.method in ("eagle3", "dflash", "dspark"):
                 # EAGLE3 and DFlash may require auxiliary target hidden states.
                 self.use_aux_hidden_state_outputs = True
                 if self.use_pp and self.speculative_config.method == "eagle3":
@@ -762,14 +762,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             intermediate_tensors = self.intermediate_tensors[:num_tokens]
 
         # Execute the model.
-        self.execute_model(
-            dummy_scheduler_output,
-            intermediate_tensors=intermediate_tensors,
-            dummy_run=True,
-            skip_attn_for_dummy_run=skip_attn,
-            is_profile=is_profile,
-        )
-        self.kv_connector.set_disabled(False)
+        try:
+            self.execute_model(
+                dummy_scheduler_output,
+                intermediate_tensors=intermediate_tensors,
+                dummy_run=True,
+                skip_attn_for_dummy_run=skip_attn,
+                is_profile=is_profile,
+            )
+        finally:
+            self.kv_connector.set_disabled(False)
 
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
@@ -1010,6 +1012,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     capture_target_sampler(self.model, self.rejection_sampler)
         if self._ple_offload_connector is not None:
             self._ple_offload_connector.release_outputs()
+        torch.accelerator.empty_cache()
 
         end_time = time.perf_counter()
         end_free_gpu_memory = torch.cuda.mem_get_info()[0]
@@ -1411,6 +1414,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 cached_logits = sparse_result
             else:
                 sampler_output = sparse_result
+        elif (
+            getattr(self.speculator, "samples_plain_steps", False)
+            and self.lora_config is None
+            and self.rejection_sampler is not None
+        ):
+            # Inkling2 DSpark: steps without drafts (width 0) may take the
+            # speculator's shard-local greedy path too. None = usual path.
+            sampler_output = self.speculator.try_sample_target(
+                self.model,
+                self.rejection_sampler,
+                sample_hidden_states,
+                input_batch,
+                grammar_output,
+            )
         sampler_output = maybe_sample_greedy(
             self.model,
             self.sampler,
@@ -1628,9 +1645,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Hybrid Mamba align-mode prefix caching migrates recurrent state
             # across block boundaries before attention metadata consumes it.
+            # Pass request-indexed block tables so PP-pipelined postprocess_state
+            # always resolves each req_idx against its own row even after a
+            # later step overwrites input_block_tables.
+            req_block_tables = tuple(bt.gpu for bt in self.block_tables.block_tables)
             self.model_state.preprocess_state(
                 input_batch,
-                block_tables,
+                req_block_tables,
                 self.kv_cache_config,
                 self.req_states.num_computed_tokens.gpu,
             )
@@ -1872,8 +1893,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # next-step drafts are applied from the PP-depth slot ring.
             self.postprocess_num_computed_tokens(input_batch)
             if not all_decode_next:
+                # In a mixed prefill + spec-decode batch on a non-last PP rank,
+                # only prefill requests lack a sampled count from the last rank;
+                # decode requests will receive their actual accepted count from
+                # the PP ring and must not be prematurely overwritten with 1.
+                if (
+                    input_batch.is_prefilling_np is not None
+                    and not input_batch.is_prefilling_np.all()
+                ):
+                    prefill_mask = torch.as_tensor(
+                        input_batch.is_prefilling_np,
+                        dtype=torch.bool,
+                        device=input_batch.idx_mapping.device,
+                    )
+                    pp_idx_mapping = torch.where(
+                        prefill_mask, input_batch.idx_mapping, -1
+                    )
+                else:
+                    pp_idx_mapping = input_batch.idx_mapping
                 self.model_state.postprocess_state(
-                    input_batch.idx_mapping,
+                    pp_idx_mapping,
                     0,
                     self.req_states.num_computed_tokens.gpu,
                 )
@@ -2033,10 +2072,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._step_profiler.finish_context(
                 mtp_profile_ctx, "draft_total", mtp_draft_start
             )
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             num_draft_tokens = None
             if hasattr(self.speculator, "next_num_draft_tokens"):
                 num_draft_tokens = self.speculator.next_num_draft_tokens()
+            if num_draft_tokens != 0 or not getattr(
+                self.speculator, "skips_unused_draft_copy", False
+            ):
+                # (Inkling2 DSpark at width 0 hands no drafts on.)
+                self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch,
                 draft_tokens,

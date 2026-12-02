@@ -261,7 +261,7 @@ from .utils import (
     KVBlockZeroer,
     add_kv_sharing_layers_to_kv_cache_groups,
     bind_kv_cache,
-    compressed_kernel_block_size,
+    kv_cache_view_page_rows,
     prepare_kernel_block_sizes,
     sanity_check_mm_encoder_outputs,
 )
@@ -7645,8 +7645,25 @@ class GPUModelRunner(
         # The buffer can be replaced (grown), so its address is part of the key.
         state = (buffer.data_ptr(), keys)
         if keys and state != getattr(self, "_coupled_keys_state", None):
-            staged = torch.tensor(keys, dtype=torch.int64).pin_memory()
-            buffer[:num_reqs].copy_(staged, non_blocking=True)
+            ring = getattr(self, "_coupled_keys_ring", None)
+            if ring is None or ring[0][0].numel() < self.max_num_reqs:
+                ring = [
+                    (
+                        torch.zeros(
+                            self.max_num_reqs, dtype=torch.int64, pin_memory=True
+                        ),
+                        torch.cuda.Event(),
+                    )
+                    for _ in range(8)
+                ]
+                self._coupled_keys_ring = ring
+                self._coupled_keys_turn = 0
+            staged, uploaded = ring[self._coupled_keys_turn]
+            self._coupled_keys_turn = (self._coupled_keys_turn + 1) % len(ring)
+            uploaded.synchronize()
+            staged[:num_reqs].copy_(torch.tensor(keys, dtype=torch.int64))
+            buffer[:num_reqs].copy_(staged[:num_reqs], non_blocking=True)
+            uploaded.record()
             self._coupled_keys_state = state
 
     def _set_coupled_rows(
@@ -8348,6 +8365,10 @@ class GPUModelRunner(
             return False
         if not self._non_argmax_logits_processors_inactive(sampling_metadata):
             self._trace_greedy_token_fastpath("logits_processor")
+            return False
+        holder = sampling_metadata.thinking_budget_state_holder
+        if holder is not None and holder.has_tracked_requests():
+            self._trace_greedy_token_fastpath("thinking_budget")
             return False
         self._trace_greedy_token_fastpath("enabled")
         return True
@@ -10831,23 +10852,28 @@ class GPUModelRunner(
             spec_cad, token_indices, num_rejected = drafter.prepare_inputs_padded(
                 static_cad, spec, d["valid"]
             )
-            total = spec_cad.num_actual_tokens
-            hidden = torch.cat(
-                [d[f"aux{i}"][:total] for i in range(len(aux_hidden_states))],
-                dim=-1,
+            from vllm.models.deepseek_v41.propose_graph import (
+                bind_static_attn_metadata,
             )
-            return drafter.propose(
-                target_token_ids=self.input_ids.gpu[:total],
-                target_positions=self._get_positions(total),
-                target_hidden_states=hidden,
-                next_token_ids=d["next"],
-                token_indices_to_sample=token_indices,
-                sampling_metadata=sm_use,
-                common_attn_metadata=spec_cad,
-                mm_embed_inputs=None,
-                num_rejected_tokens_gpu=num_rejected,
-                slot_mappings=slot_mappings,
-            )
+
+            with bind_static_attn_metadata(drafter, spec_cad):
+                total = spec_cad.num_actual_tokens
+                hidden = torch.cat(
+                    [d[f"aux{i}"][:total] for i in range(len(aux_hidden_states))],
+                    dim=-1,
+                )
+                return drafter.propose(
+                    target_token_ids=self.input_ids.gpu[:total],
+                    target_positions=self._get_positions(total),
+                    target_hidden_states=hidden,
+                    next_token_ids=d["next"],
+                    token_indices_to_sample=token_indices,
+                    sampling_metadata=sm_use,
+                    common_attn_metadata=spec_cad,
+                    mm_embed_inputs=None,
+                    num_rejected_tokens_gpu=num_rejected,
+                    slot_mappings=slot_mappings,
+                )
 
         if cad.max_query_len > self.num_spec_tokens + 1:
             # A prefill chunk in the step: its shape is new nearly every time
@@ -11649,33 +11675,37 @@ class GPUModelRunner(
                 continue
 
             # Get the logits corresponding to this req's prompt tokens.
-            # If this is a partial request (i.e. chunked prefill),
-            # then there is prompt logprob generated for each index.
+            # Chunk along the prompt-token dimension (matching MRV2) so long
+            # prefills never materialize full [4096, vocab] FP16 + FP32
+            # log_softmax tensors simultaneously (5.7-7.6 GiB OOM spike).
             req_idx = self.input_batch.req_id_to_index[req_id]
             offset = self.query_start_loc.np[req_idx].item()
             prompt_hidden_states = hidden_states[offset : offset + num_logits]
-            logits = self.model.compute_logits(prompt_hidden_states)
-
-            # Get the "target" tokens for each index. For prompt at index i,
-            # the token at prompt index i+1 is the "sampled" token we want
-            # to gather the logprob for.
             tgt_token_ids = prompt_token_ids[start_tok : start_tok + num_logits]
+            chunk_size = max(1, int(envs.VLLM_PROMPT_LOGPROBS_CHUNK_SIZE))
+            for chunk_start in range(0, num_logits, chunk_size):
+                chunk_end = min(chunk_start + chunk_size, num_logits)
+                chunk_hidden = prompt_hidden_states[chunk_start:chunk_end]
+                logits = self.model.compute_logits(chunk_hidden)
+                chunk_tgt = tgt_token_ids[chunk_start:chunk_end]
+                logprobs = self.sampler.compute_logprobs(logits)
+                del logits
+                token_ids, gathered_logprobs, ranks, _ = self.sampler.gather_logprobs(
+                    logprobs, num_prompt_logprobs, chunk_tgt
+                )
+                del logprobs
 
-            # Compute prompt logprobs.
-            logprobs = self.sampler.compute_logprobs(logits)
-            token_ids, logprobs, ranks, _ = self.sampler.gather_logprobs(
-                logprobs, num_prompt_logprobs, tgt_token_ids
-            )
-
-            # Transfer GPU->CPU async.
-            chunk_slice = slice(start_idx, start_idx + num_logits)
-            logprobs_tensors.logprob_token_ids[chunk_slice].copy_(
-                token_ids, non_blocking=True
-            )
-            logprobs_tensors.logprobs[chunk_slice].copy_(logprobs, non_blocking=True)
-            logprobs_tensors.selected_token_ranks[chunk_slice].copy_(
-                ranks, non_blocking=True
-            )
+                # Transfer GPU->CPU async.
+                chunk_slice = slice(start_idx + chunk_start, start_idx + chunk_end)
+                logprobs_tensors.logprob_token_ids[chunk_slice].copy_(
+                    token_ids, non_blocking=True
+                )
+                logprobs_tensors.logprobs[chunk_slice].copy_(
+                    gathered_logprobs, non_blocking=True
+                )
+                logprobs_tensors.selected_token_ranks[chunk_slice].copy_(
+                    ranks, non_blocking=True
+                )
 
         # Remove requests that have completed prefill from the batch
         # num_prompt_logprobs_dict.
@@ -13565,29 +13595,15 @@ class GPUModelRunner(
                 num_blocks = raw_tensor.numel() // kv_cache_spec.page_size_bytes
                 if isinstance(kv_cache_spec, AttentionSpec):
                     has_attn = True
-                    # Compressed MLA is split into physical pool pages instead
-                    # of the scheduler's attention-kernel blocks.
-                    if kv_cache_spec.storage_block_size != kv_cache_spec.block_size:
-                        # QSA side caches consume physical block tables; paged
-                        # MQA indexers consume smaller virtual pages. Match the
-                        # metadata builder and the V2 cache layout in each case.
-                        uses_physical_block_table = (
-                            attn_backend.get_builder_cls().uses_physical_block_table
-                        )
-                        shape_block_size = (
-                            kv_cache_spec.storage_block_size
-                            if uses_physical_block_table
-                            else compressed_kernel_block_size(kv_cache_spec)
-                        )
-                        kernel_num_blocks = num_blocks * (
-                            kv_cache_spec.storage_block_size // shape_block_size
-                        )
-                    else:
-                        num_blocks_per_kv_block = (
-                            kv_cache_spec.block_size // kernel_block_size
-                        )
-                        kernel_num_blocks = num_blocks * num_blocks_per_kv_block
-                        shape_block_size = kernel_block_size
+                    # Compressed caches are split into the view pages the
+                    # metadata builder and the KV block zeroer also derive
+                    # from kv_cache_view_page_rows.
+                    shape_block_size = kv_cache_view_page_rows(
+                        kv_cache_spec, kernel_block_size, attn_backend
+                    )
+                    kernel_num_blocks = num_blocks * (
+                        kv_cache_spec.storage_block_size // shape_block_size
+                    )
 
                     kv_cache_shape = attn_backend.get_kv_cache_shape(
                         kernel_num_blocks,

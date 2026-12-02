@@ -313,7 +313,8 @@ class _GreedyDraftRejectionGraph:
         )
         if probe_fn is None:
             return False
-        ids, values, fallback = probe_fn(self.hidden, _TARGET_PROBE_K)
+        probe_k = _TARGET_PROBE_K
+        ids, values, fallback = probe_fn(self.hidden, probe_k)
         if fallback is None:
             return False
         sampler = self.sampler

@@ -72,6 +72,8 @@ def _copy_mamba_state_to_block_id(
         # Temporal state chooses the accepted speculative column.
         if TEMPORAL_REPLAY:
             src_block_id = tl.load(block_table + src_col).to(tl.int64)
+            if src_block_id == dst_block_id:
+                return
         else:
             src_block_id = tl.load(block_table + src_col + token_bias).to(tl.int64)
         src_addr = state_base_addr + src_block_id * state_block_stride
@@ -232,7 +234,7 @@ def _precopy_mamba_align_kernel(
         return
     _copy_mamba_state_block(
         state_idx,
-        batch_idx,
+        req_idx,
         src_col,
         dst_col,
         token_bias,
@@ -304,7 +306,7 @@ def _postprocess_mamba_align_kernel(
         if not skip_full:
             _copy_mamba_state_block(
                 state_meta_idx,
-                batch_idx,
+                req_idx,
                 src_col,
                 dst_col,
                 token_bias,
@@ -348,7 +350,7 @@ def _postprocess_mamba_align_kernel(
                 if not skip_ckpt:
                     _copy_mamba_state_to_block_id(
                         state_meta_idx,
-                        batch_idx,
+                        req_idx,
                         src_col,
                         ckpt_dst_id,
                         bias_64,

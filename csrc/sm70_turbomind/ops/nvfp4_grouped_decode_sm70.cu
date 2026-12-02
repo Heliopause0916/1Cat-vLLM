@@ -72,6 +72,15 @@ __device__ __forceinline__ void decode(unsigned packed, half2 scale,
     out[i] = __hmul2(*reinterpret_cast<half2*>(v + i), scale);
 }
 
+__device__ __forceinline__ half nvfp4_clamp_hmma_scale(half prepared) {
+  // Clamp |prepared| <= 3.998046875 (0x43ff) so * 16384.0 <= 65504.0 (finite
+  // FP16 max), preventing +/-inf * 0 = NaN inside decode(). Flush NaN -> 0.
+  const float f = __half2float(prepared);
+  const float clamped =
+      (f == f) ? fminf(fmaxf(f, -3.998046875f), 3.998046875f) : 0.0f;
+  return __hmul(__float2half_rn(clamped), __ushort_as_half(0x7400U));
+}
+
 __device__ __forceinline__ half nvfp4_strict_hmma_scale(uint8_t scale_code,
                                                         float global_scale) {
   const unsigned code = scale_code;
@@ -80,11 +89,13 @@ __device__ __forceinline__ half nvfp4_strict_hmma_scale(uint8_t scale_code,
       static_cast<unsigned>((0x232221201e1c1800ULL >> (mag * 8U)) & 0xffU)
       << 8U;
   unsigned half_bits =
-      mag < 8U ? sub_hi : (mag == 0x7fU ? 0x7e00U : (mag << 7U) + 0x2000U);
+      mag < 8U ? sub_hi : (mag == 0x7fU ? 0x0000U : (mag << 7U) + 0x2000U);
   half_bits |= (code & 0x80U) << 8U;
   const half raw_scale = *reinterpret_cast<const half*>(&half_bits);
-  const half prepared = __float2half_rn(__half2float(raw_scale) * global_scale);
-  return __hmul(prepared, __float2half_rn(16384.0f));
+  const float prod = __half2float(raw_scale) * global_scale;
+  const float clamped =
+      (prod == prod) ? fminf(fmaxf(prod, -3.998046875f), 3.998046875f) : 0.0f;
+  return __hmul(__float2half_rn(clamped), __ushort_as_half(0x7400U));
 }
 
 #define PACKED_MMA(C, A0, A1, B0, B1)                               \
@@ -156,7 +167,7 @@ __global__ __launch_bounds__(64 * Split, MinBlocks) void w13_kernel(
         if constexpr (RawScale) {
           scalar = nvfp4_strict_hmma_scale(__ldg(sc + s_idx), gs);
         } else {
-          scalar = __hmul(__ldg(s + s_idx), __float2half_rn(16384.0f));
+          scalar = nvfp4_clamp_hmma_scale(__ldg(s + s_idx));
         }
         const half2 scale = __halves2half2(scalar, scalar);
         half2 decoded[4];
@@ -380,7 +391,7 @@ __global__ void w2_kernel(const half* x, const uint32_t* weights,
       if constexpr (RawScale) {
         scalar = nvfp4_strict_hmma_scale(__ldg(sc + s_idx), gs);
       } else {
-        scalar = __hmul(__ldg(s + s_idx), __float2half_rn(16384.0f));
+        scalar = nvfp4_clamp_hmma_scale(__ldg(s + s_idx));
       }
       const half2 scale = __halves2half2(scalar, scalar);
       half2 decoded[8];
@@ -467,7 +478,7 @@ __global__ __launch_bounds__(1024) void w2_batch_reduce_kernel(
         if constexpr (RawScale) {
           scalar = nvfp4_strict_hmma_scale(__ldg(sc + s_idx), gs);
         } else {
-          scalar = __hmul(__ldg(s + s_idx), __float2half_rn(16384.0f));
+          scalar = nvfp4_clamp_hmma_scale(__ldg(s + s_idx));
         }
         const half2 scale = __halves2half2(scalar, scalar);
         half2 decoded[8];

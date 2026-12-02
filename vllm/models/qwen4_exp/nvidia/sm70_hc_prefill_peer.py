@@ -112,12 +112,12 @@ def _peer_combine_norm(
     partial += _read_partial(p1, global_row, col, HALF_BYTES, FLAG_BYTES, SUM2)
     partial += _read_partial(p2, global_row, col, HALF_BYTES, FLAG_BYTES, SUM2)
     partial += _read_partial(p3, global_row, col, HALF_BYTES, FLAG_BYTES, SUM2)
-    block = partial.to(tl.float16).to(tl.float32)
+    block = tl.clamp(partial, -65504.0, 65504.0).to(tl.float16).to(tl.float32)
     for stream in tl.static_range(4):
         position = row * 10240 + stream * 2560 + col
         residual = tl.load(hidden + position, col < 2560, 0).to(tl.float32)
         factor = 2 * tl.sigmoid(tl.load(inj + row * 4 + stream).to(tl.float32) / 4)
-        value = (residual + factor * block).to(tl.float16)
+        value = tl.clamp(residual + factor * block, -65504.0, 65504.0).to(tl.float16)
         tl.store(updated + position, value, col < 2560)
         if NORMALIZE:
             fp32 = value.to(tl.float32)
@@ -181,7 +181,11 @@ class HcPrefillPeerRuntime:
             padded_max_rows = ((max_rows + 3) // 4) * 4
             self.rs_bank_bytes = padded_max_rows * 2560 * 2
             self.w_bank_bytes = (88 * 10240 + 2560 * 320) * 2
-            self.num_static_w_slots = 100
+            # Pin 100 static HC weight slots (~344 MiB) on 32GB V100 to avoid
+            # per-layer dynamic P2P weight unpack/gather during prefill; keep
+            # 0 on 16GB V100 where VRAM headroom is tighter.
+            total_vram = torch.cuda.get_device_properties(local_dev).total_memory
+            self.num_static_w_slots = 100 if total_vram >= (28 << 30) else 0
             self.ag_bank_bytes = padded_max_rows * 2560 * 2
             self.sync_bytes = 256
             self.total_bytes = (
@@ -258,7 +262,7 @@ class HcPrefillPeerRuntime:
             self.barrier_out = torch.empty_like(self.barrier_in)
 
     def can_use(self, hidden, first, second, injection, weight) -> bool:
-        min_rows = 1024 if getattr(self, "p2p_enabled", False) else 4096
+        min_rows = 320 if getattr(self, "p2p_enabled", False) else 4096
         valid_weights = (
             (2560, 10240) if getattr(self, "p2p_enabled", False) else (10240,)
         )
@@ -295,7 +299,7 @@ class HcPrefillPeerRuntime:
             getattr(self, "p2p_enabled", False)
             and self.pointers
             and not torch.cuda.is_current_stream_capturing()
-            and 1024 <= padded_rows <= ((self.max_rows + 3) // 4) * 4
+            and 320 <= padded_rows <= ((self.max_rows + 3) // 4) * 4
             and padded_rows * 2560 * 2 <= self.rs_bank_bytes
         ):
             return None
@@ -350,7 +354,7 @@ class HcPrefillPeerRuntime:
             getattr(self, "p2p_enabled", False)
             and self.pointers
             and not torch.cuda.is_current_stream_capturing()
-            and 1024 <= 4 * hidden.shape[0] <= ((self.max_rows + 3) // 4) * 4
+            and 320 <= 4 * hidden.shape[0] <= ((self.max_rows + 3) // 4) * 4
             and first.ndim == 2
             and first.shape[1] == 2560
             and hidden.shape[1] == 10240
@@ -462,7 +466,7 @@ class HcPrefillPeerRuntime:
             and self.pointers
             and not torch.cuda.is_current_stream_capturing()
             and x.ndim == 2
-            and 256 <= x.shape[0] <= (self.max_rows + 3) // 4
+            and 80 <= x.shape[0] <= (self.max_rows + 3) // 4
             and x.shape[1] == 10240
             and x.dtype == torch.float16
             and x.device == self.device
@@ -578,7 +582,7 @@ class HcPrefillPeerRuntime:
         injection = torch.empty(
             (local_rows, 4), dtype=torch.float16, device=self.device
         )
-        if local_rows >= 256 and os.getenv("FN_HC_FUSED_DOWN", "0") != "0":
+        if local_rows >= 80 and os.getenv("FN_HC_FUSED_DOWN", "0") != "0":
             torch.ops.vllm_sm70_fn_prefill.hc_down_proj_split_silu(
                 lora, injection, x, cur_down
             )
@@ -592,10 +596,10 @@ class HcPrefillPeerRuntime:
 
         slot = self._ag_ep_host & 1
         ptr = self.ag_ptrs[self.rank] + slot * self.ag_bank_bytes
-        use_fused_up = local_rows >= 256 and os.getenv("FN_HC_FUSED_UP", "0") != "0"
+        use_fused_up = local_rows >= 80 and os.getenv("FN_HC_FUSED_UP", "0") != "0"
         do_async_pull = (
             defer_pull
-            and local_rows >= 256
+            and local_rows >= 80
             and os.getenv("FN_HC_ASYNC_PULL", "1") != "0"
         )
         if use_fused_up and do_async_pull:
@@ -843,10 +847,11 @@ def prepare_hc_prefill_peer_runtime(vllm_config, device) -> None:
     communicator = group.device_communicator
     ca = getattr(communicator, "ca_comm", None)
     nccl = getattr(communicator, "pynccl_comm", None)
-    max_rows = min(
-        16384, max(_MAX_ROWS, vllm_config.scheduler_config.max_num_batched_tokens)
-    )
-    sched_rows = vllm_config.scheduler_config.max_num_batched_tokens
+    sched_rows = int(vllm_config.scheduler_config.max_num_batched_tokens)
+    # Size RS/AG IPC banks to the configured prefill batch bound (e.g. 4096 on
+    # 32GB -> 80 MiB, 2048 on 16GB -> 40 MiB) instead of hard-flooring at 8192
+    # rows (160 MiB), saving 80-120 MiB/GPU of non-torch IPC VRAM.
+    max_rows = min(16384, max(1024, sched_rows))
     reason = (
         "requires_tp4"
         if group.world_size != 4
@@ -856,8 +861,8 @@ def prepare_hc_prefill_peer_runtime(vllm_config, device) -> None:
         if nccl is None or nccl.disabled
         else "ipc_close_operator_missing"
         if not hasattr(torch.ops._C, "sm70_ring_close_mem_handle")
-        else "query_capacity_below_1024"
-        if sched_rows < 1024
+        else "query_capacity_below_320"
+        if sched_rows < 320
         else None
     )
     reasons = [None] * group.world_size

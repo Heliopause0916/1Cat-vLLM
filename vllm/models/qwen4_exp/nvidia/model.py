@@ -890,6 +890,21 @@ class Qwen4ExpModel(nn.Module):
                 self.dcp_local_indices_buffer = dcp_local_indices_buffer
                 self.dcp_partial_output_buffer = dcp_partial_output_buffer
                 self.dcp_partial_lse_buffer = dcp_partial_lse_buffer
+                if vllm_config.parallel_config.dcp_comm_backend == "a2a":
+                    from vllm.v1.attention.ops.dcp_alltoall import (
+                        prealloc_dcp_a2a_workspace,
+                    )
+
+                    # The QSA A2A fallback exchanges FP32 partial results.
+                    # Reserve its largest batch before collectives can be in flight.
+                    prealloc_dcp_a2a_workspace(
+                        max_tokens,
+                        2,
+                        gathered_heads // 2,
+                        int(config.head_dim),
+                        torch.float32,
+                        dcp_partial_output_buffer.device,
+                    )
         embedding_quant = (
             vllm_config.quant_config
             if vllm_config.model_config.quantization == "gguf"
@@ -1446,7 +1461,7 @@ class Qwen4ExpForCausalLM(
         )
         return bool(
             getattr(self, "_hc_prefill_sequence_qualified", False)
-            and 1024 <= rows <= 16384
+            and 320 <= rows <= 16384
             and intermediate_tensors is None
             and kwargs.get("deepstack_input_embeds") is None
             and (inputs_embeds is None or inputs_embeds.dtype == torch.float16)
@@ -1599,22 +1614,37 @@ class Qwen4ExpForCausalLM(
         return self.logits_processor.get_top_tokens(head, hidden_states)
 
     def get_topk_tokens_and_logits(self, hidden_states: torch.Tensor, top_k: int):
+        head = (
+            self._sm70_target_head
+            if self._sm70_target_head is not None
+            else self.lm_head
+        )
         return self.logits_processor.get_topk_tokens_and_logits(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def get_topk_tokens_and_logits_with_fallback(
         self, hidden_states: torch.Tensor, top_k: int
     ):
+        head = (
+            self._sm70_target_head
+            if self._sm70_target_head is not None
+            else self.lm_head
+        )
         return self.logits_processor.get_topk_tokens_and_logits_with_fallback(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def get_compact_target_probe_with_fallback(
         self, hidden_states: torch.Tensor, top_k: int
     ):
+        head = (
+            self._sm70_target_head
+            if self._sm70_target_head is not None
+            else self.lm_head
+        )
         return self.logits_processor.get_compact_target_probe_with_fallback(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:

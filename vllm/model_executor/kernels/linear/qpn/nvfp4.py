@@ -73,8 +73,9 @@ _SM70_NVFP4_QPN2_CONFIGS = {
     (5120, 3584, False): (16, 2),
     # Qwen3.8 GDN qkvzba is logically N=4120 on TP4 and N=8240 on TP2. QPN2
     # consumes the zero-padded physical N=4128 / N=8256 layout and crops rows.
+    # On TP2 (258 tiles), SplitK=8 (4 CTAs/SM -> 320 slots) fits in one wave.
     (5120, 4128, False): (16, 2),
-    (5120, 8256, False): (16, 2),
+    (5120, 8256, False): (8, 2),
     (5120, 8704, False): (8, 2),
     (5120, 8704, True): (8, 2),
     (4352, 5120, False): (16, 2),
@@ -247,6 +248,73 @@ class Qpn2NvFp4LinearKernel(TurboMindNvFp4LinearKernel):
                 k, n, self.config.gated_silu
             )
             layer.sm70_nvfp4_qpn2 = True
+            prefix = getattr(layer, "prefix", "") or ""
+            state = getattr(layer, sm70_tm.STATE_ATTR, None)
+            tp_size = getattr(layer, "tp_size", 1)
+            # Auxiliary hidden-state capture (e.g. DFlash2 target_layer_ids or
+            # Eagle3 aux layers) breaks AllReduceFusionPass after the captured
+            # layer's mlp.down_proj, leaving a plain all_reduce consumer. Never
+            # register DirectPush on down_proj layers that feed aux capture.
+            down_proj_blocked = ".layers.63." in prefix
+            if prefix.endswith(".mlp.down_proj") and not down_proj_blocked:
+                from vllm.config import get_current_vllm_config_or_none
+
+                vllm_cfg = get_current_vllm_config_or_none()
+                spec_cfg = (
+                    getattr(vllm_cfg, "speculative_config", None)
+                    if vllm_cfg is not None
+                    else None
+                )
+                spec_method = (
+                    getattr(spec_cfg, "method", None) if spec_cfg is not None else None
+                )
+                if spec_method in ("dflash", "dflash2", "eagle3"):
+                    aux_layers: set[int] = set()
+                    draft_mc = getattr(spec_cfg, "draft_model_config", None)
+                    draft_hf = getattr(draft_mc, "hf_config", None)
+                    dflash_cfg = (
+                        getattr(draft_hf, "dflash_config", None)
+                        if draft_hf is not None
+                        else None
+                    )
+                    if isinstance(dflash_cfg, dict):
+                        tids = dflash_cfg.get("target_layer_ids") or ()
+                        aux_layers.update(int(x) for x in tids)
+                    if not aux_layers:
+                        # Conservative fallback if target_layer_ids unavailable.
+                        down_proj_blocked = True
+                    else:
+                        # Parse `.layers.<idx>.` and block both pre- and
+                        # post-layer capture indexing conventions.
+                        after = prefix.split(".layers.", 1)[1]
+                        idx_str = after.split(".", 1)[0]
+                        if idx_str.isdigit():
+                            layer_idx = int(idx_str)
+                            if layer_idx in aux_layers or (layer_idx + 1) in aux_layers:
+                                down_proj_blocked = True
+            if (
+                state is not None
+                and not self.config.gated_silu
+                and n == 5120
+                and (
+                    (tp_size == 4 and k in (4352, 1536))
+                    or (tp_size == 2 and k in (8704, 3072))
+                )
+                and getattr(layer, "bias", None) is None
+                and ".layers." in prefix
+                and not prefix.startswith("mtp.")
+                and ".mtp." not in prefix
+                and (
+                    (prefix.endswith(".mlp.down_proj") and not down_proj_blocked)
+                    or prefix.endswith(".self_attn.o_proj")
+                    or (
+                        prefix.endswith(".linear_attn.out_proj")
+                        and ".layers.0." not in prefix
+                    )
+                )
+                and hasattr(torch.ops._C, "nvfp4_qpn2_register_direct_push_weight")
+            ):
+                torch.ops._C.nvfp4_qpn2_register_direct_push_weight(state.weight)
             logger.info_once(
                 "SM70 NVFP4 retains one native QPN2 layout with shared "
                 "bounded prefill scratch."
@@ -305,6 +373,13 @@ class Qpn2NvFp4LinearKernel(TurboMindNvFp4LinearKernel):
                     "The requested SM70 NVFP4 QPN2-packed prefill "
                     "route is unavailable; retaining TurboMind for "
                     f"large M. Missing ops: {missing_prefill_ops}."
+                )
+            elif not (0.0 < qpn2_global_scale < 65504.0 / (448.0 * 16384.0)):
+                logger.warning_once(
+                    "SM70 NVFP4 QPN2-packed prefill skipped because "
+                    "weight_global_scale=%.6g exceeds the FP16 2**14 bias "
+                    "safe ceiling; retaining TurboMind for large M.",
+                    qpn2_global_scale,
                 )
             else:
                 qpn2_prefill_enabled = True

@@ -288,12 +288,21 @@ class FlashAttnV100Impl(TritonAttentionImpl):
 
             requested = runtime_resources_for(engine).get("gpu_memory_budget_bytes")
             if requested is None:
-                raise RuntimeError(
-                    "automatic FP8 bridge budgeting requires the GPU "
-                    "worker memory snapshot; initialize the worker or set "
-                    "fp8_bridge_workspace_bytes/fp8_bridge_head_groups"
+                logger.warning_once(
+                    "FP8 bridge workspace: no GPU memory snapshot at init; "
+                    "skipping automatic budgeting. Set fp8_bridge_workspace_"
+                    "bytes or fp8_bridge_head_groups to enable.",
+                    scope="process",
                 )
-            budget = requested // 32
+                return
+            # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget), cap the
+            # optional FP16 prefill-bridge reservation to 128 MiB so 256K
+            # contexts don't permanently pin ~256 MiB out of the KV pool.
+            budget = (
+                min(requested // 32, 128 << 20)
+                if requested <= (18 << 30)
+                else requested // 32
+            )
         self.fp8_bridge_workspace_plan = _config.Fp8BridgeWorkspacePlan.build(
             budget_bytes=budget,
             max_model_len=engine.model_config.max_model_len,

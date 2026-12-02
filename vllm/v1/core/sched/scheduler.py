@@ -30,6 +30,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsManager,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.multimodal.cache import has_cache_references
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -243,6 +244,13 @@ class Scheduler(SchedulerInterface):
         # requests so that they can free the cached states for those requests.
         # This is flushed at the end of each scheduling step.
         self.finished_req_ids: set[str] = set()
+
+        # Finished requests that carry shm processor-cache references, per
+        # client: request id -> whether the workers received the request. A
+        # reference is balanced only by the workers' reads, so the frontend
+        # gives back those of requests the workers never received. Sent with
+        # the next outputs, see EngineCoreOutputs.finished_mm_requests.
+        self.finished_mm_requests: dict[int, dict[str, bool]] = defaultdict(dict)
 
         # Counter for requests waiting for streaming input. Used to calculate
         # number of unfinished requests
@@ -646,8 +654,18 @@ class Scheduler(SchedulerInterface):
         end = start + num_new_tokens
         # The rest of the prompt fits this step and no tail checkpoint is
         # wanted: do not split it at the last cacheable (replay) boundary.
-        skip_tail = end >= prefill_end and not getattr(
-            self.cache_config, "mamba_tail_checkpoint", True
+        # However, if `start` is mid-block (e.g. partial prefix cache hit) and
+        # `end` crosses the block boundary, we must still stop at that boundary
+        # so the stale mid-block Mamba state is not cached under a full-block
+        # hash.
+        next_block_boundary = (start // block_size + 1) * block_size
+        crosses_partial_block = (start % block_size != 0) and (
+            end > next_block_boundary
+        )
+        skip_tail = (
+            end >= prefill_end
+            and not crosses_partial_block
+            and not getattr(self.cache_config, "mamba_tail_checkpoint", True)
         )
         if skip_tail:
             last_cache_position = 0
@@ -855,13 +873,22 @@ class Scheduler(SchedulerInterface):
                         ),
                         default=0,
                     )
+                    # Preserve full-block chunk alignment on large-block hybrid
+                    # KV/state pools (e.g. block_size=2048) so long concurrent
+                    # prefills avoid sub-block 1024/512 fragmentation.
+                    _block_aligned_floor = max(
+                        self.cache_config.block_size,
+                        self.mamba_state_block_size or 0,
+                    )
                     if _max_prefill_computed >= 49152:
                         _concurrent_cap = min(
-                            self._split_mtp_concurrent_prefill_cap, 512
+                            self._split_mtp_concurrent_prefill_cap,
+                            max(512, _block_aligned_floor),
                         )
                     elif _max_prefill_computed >= 16384:
                         _concurrent_cap = min(
-                            self._split_mtp_concurrent_prefill_cap, 1024
+                            self._split_mtp_concurrent_prefill_cap,
+                            max(1024, _block_aligned_floor),
                         )
                     else:
                         _concurrent_cap = self._split_mtp_concurrent_prefill_cap
@@ -1283,7 +1310,7 @@ class Scheduler(SchedulerInterface):
                     - request.num_tokens
                     - request.num_output_placeholders
                 )
-                if num_scheduled_spec_tokens not in (flat_len, tree_len):
+                if flat_len < num_scheduled_spec_tokens < tree_len:
                     _ddtree_debug_log(
                         "schedule restoring flat req=%s scheduled_spec=%d "
                         "flat_len=%d tree_len=%d num_new_before=%d",
@@ -1295,7 +1322,7 @@ class Scheduler(SchedulerInterface):
                     )
                     num_new_tokens -= num_scheduled_spec_tokens - flat_len
 
-            if num_new_tokens == 0:
+            if num_new_tokens <= 0:
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -1492,6 +1519,19 @@ class Scheduler(SchedulerInterface):
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
                             request_id,
                         )
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                # Under async scheduling with multiple steps in flight, do not
+                # resume a preempted request until its stale in-flight steps
+                # have drained; otherwise the returning stale output collides
+                # with the resumed run.
+                if (
+                    self.scheduler_config.async_scheduling
+                    and request.status == RequestStatus.PREEMPTED
+                    and request.num_in_flight_steps > 0
+                ):
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
@@ -1867,7 +1907,13 @@ class Scheduler(SchedulerInterface):
                     ):
                         self._split_mtp_decode_steps_due = 2
                     else:
-                        self._split_mtp_decode_steps_due = 8
+                        _block_aligned_floor = max(
+                            self.cache_config.block_size,
+                            self.mamba_state_block_size or 0,
+                        )
+                        self._split_mtp_decode_steps_due = (
+                            4 if _block_aligned_floor >= 2048 else 8
+                        )
                     self._split_mtp_prefill_burst_tokens = 0
                 else:
                     self._split_mtp_decode_steps_due = 2
@@ -1911,6 +1957,12 @@ class Scheduler(SchedulerInterface):
                 )
                 for req in scheduled_new_reqs
             ]
+        # The workers fetch the shm processor-cache items of every new request
+        # in this output, which balances their references. Set here rather
+        # than when the request was taken from the waiting queue: schedule()
+        # can still raise before this output exists.
+        for req in scheduled_new_reqs:
+            req.sent_to_workers = True
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
@@ -2592,6 +2644,13 @@ class Scheduler(SchedulerInterface):
                 request.num_kv_load_outputs_to_discard -= 1
                 continue
 
+            if request.async_tokens_to_discard > 0:
+                # The request was force-preempted in reset_prefix_cache; drop
+                # one stale in-flight async output frame before applying any
+                # speculative rejection rollback to the resumed request.
+                request.async_tokens_to_discard -= 1
+                continue
+
             req_index = model_runner_output.req_id_to_index[req_id]
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
@@ -2841,6 +2900,18 @@ class Scheduler(SchedulerInterface):
                     )
             finished_req_ids.clear()
 
+        # Requests aborted between steps have no output of their own, so this
+        # is the only way their processor-cache references get back.
+        if self.finished_mm_requests:
+            for client_index, finished_mm in self.finished_mm_requests.items():
+                if (eco := engine_core_outputs.get(client_index)) is not None:
+                    eco.finished_mm_requests = finished_mm
+                else:
+                    engine_core_outputs[client_index] = EngineCoreOutputs(
+                        finished_mm_requests=finished_mm
+                    )
+            self.finished_mm_requests.clear()
+
         if (
             stats := self.make_stats(
                 spec_decoding_stats, kv_connector_stats, cudagraph_stats, perf_stats
@@ -2948,7 +3019,46 @@ class Scheduler(SchedulerInterface):
                 # in the decoder's KV cache.
                 self.encoder_cache_manager.free_encoder_input(request, input_id)
 
-    def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
+    def _prefill_chunk_req_ids(self, scheduler_output: SchedulerOutput) -> set[str]:
+        """Requests whose prompt was still unfinished after this step.
+
+        With pipeline parallelism the next step of a request (its final prompt
+        chunk) can be scheduled before this step's output is applied, and
+        scheduling sets ``request.is_prefill_chunk`` for that later step. Only
+        the step that produced the drafts can say whether they were proposed
+        from an intermediate chunk, whose sampled token is discarded.
+        """
+        computed = {
+            new_req.req_id: new_req.num_computed_tokens
+            for new_req in scheduler_output.scheduled_new_reqs
+        }
+        cached = scheduler_output.scheduled_cached_reqs
+        computed.update(zip(cached.req_ids, cached.num_computed_tokens))
+        chunks: set[str] = set()
+        for req_id, num_computed in computed.items():
+            request = self.requests.get(req_id)
+            if request is None:
+                continue
+            reached = num_computed + scheduler_output.num_scheduled_tokens.get(
+                req_id, 0
+            )
+            if reached < request.num_prompt_tokens:
+                chunks.add(req_id)
+        return chunks
+
+    def update_draft_token_ids(
+        self,
+        draft_token_ids: DraftTokenIds,
+        scheduler_output: SchedulerOutput | None = None,
+    ) -> None:
+        # scheduler_output: the step that produced these drafts. Pipeline
+        # parallelism passes it, because a later step of the same request may
+        # already be scheduled (see _prefill_chunk_req_ids).
+        chunk_req_ids = (
+            self._prefill_chunk_req_ids(scheduler_output)
+            if scheduler_output is not None
+            else set()
+        )
         for req_id, spec_token_ids in zip(
             draft_token_ids.req_ids,
             draft_token_ids.draft_token_ids,
@@ -2959,7 +3069,7 @@ class Scheduler(SchedulerInterface):
                 # The request may have been finished. Skip.
                 continue
 
-            if request.is_prefill_chunk:
+            if request.is_prefill_chunk or req_id in chunk_req_ids:
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
                     request.spec_token_ids = []
@@ -3123,6 +3233,11 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            # Decided now: with the in-process executor the workers replace the
+            # address items in these very features with the fetched data.
+            request.carries_mm_cache_references = has_cache_references(
+                request.mm_features
+            )
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.connector is not None:
@@ -3204,6 +3319,10 @@ class Scheduler(SchedulerInterface):
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
+        if request.carries_mm_cache_references:
+            self.finished_mm_requests[request.client_index][request_id] = (
+                request.sent_to_workers
+            )
 
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
@@ -3271,11 +3390,9 @@ class Scheduler(SchedulerInterface):
                 self._preempt_request(request, timestamp)
                 # For async scheduling, any output frames already in flight at
                 # preemption time are now stale and must be discarded when they
-                # return. num_output_placeholders is exactly that count: 0 if
-                # the engine has drained (e.g. pause_generation(keep) waited
-                # for idle), 1 for vanilla async mid-step, or 1 + spec/PP frames
-                # otherwise.
-                request.async_tokens_to_discard = request.num_output_placeholders
+                # return. num_in_flight_steps counts exact in-flight frames
+                # (1 per async step, NOT 1 + num_spec_tokens placeholders).
+                request.async_tokens_to_discard = request.num_in_flight_steps
                 request.num_output_placeholders = 0
 
             # Clear scheduled request ids cache. Since we are forcing preemption
