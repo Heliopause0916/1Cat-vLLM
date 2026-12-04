@@ -47,9 +47,10 @@ def verify_bound(
         *replay, per_request = replay
     else:
         per_request = state_indices.shape[1] if state_indices.dim() == 2 else 1
+    max_per_request = 8 if replay is not None else 16
     if not (
         requests >= 1
-        and per_request <= 8
+        and per_request <= max_per_request
         and tokens <= requests * per_request
         and mixed_qkv.dtype == torch.float16
         and mixed_qkv.stride(1) == 1
@@ -93,7 +94,7 @@ def verify_bound(
             rbuf,
             rn,
             None,
-            per_request if requests > 1 or replay is not None else tokens,
+            per_request if requests > 1 else tokens,
             rmap,
             ckt,
             cks,
@@ -120,7 +121,7 @@ def verify_bound(
             rbuf,
             rn,
             None,
-            per_request if requests > 1 or replay is not None else tokens,
+            per_request if requests > 1 else tokens,
             rmap,
             ckt,
             cks,

@@ -1084,13 +1084,16 @@ class DFlash2Speculator(DFlashSpeculator):
             FlashAttnV100Impl,
             FlashAttnV100MetadataBuilder,
         )
+        from vllm.v1.attention.backends.flash_v100.spec.smallq_metadata import (
+            sm70_prepare_smallq_decode_metadata,
+        )
 
         has_causal = (
             any(self._group_causal.values())
             if isinstance(self._group_causal, dict)
             else self._group_causal
         )
-        if self.block_tables.cp_size != 1 or has_causal:
+        if self.block_tables.cp_size != 1:
             return
         if any(
             not isinstance(a.impl, FlashAttnV100Impl)
@@ -1113,22 +1116,55 @@ class DFlash2Speculator(DFlashSpeculator):
                 builders.append((gid, builder))
         if not builders:
             return
+        self._draft_metadata_builders = builders
         for num_reqs, num_tokens in reversed(shapes):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
                 for gid, builder in builders:
-                    builder.copy_dflash_graph_metadata(
-                        self.block_tables.input_block_tables[gid][:num_reqs],
-                        self.input_buffers.seq_lens[:num_reqs],
-                        self.input_buffers.query_start_loc[: num_reqs + 1],
-                    )
+                    bt = self.block_tables.input_block_tables[gid][:num_reqs]
+                    sl = self.input_buffers.seq_lens[:num_reqs]
+                    qsl = self.input_buffers.query_start_loc[: num_reqs + 1]
+                    builder.copy_dflash_graph_metadata(bt, sl, qsl)
+                    if (
+                        has_causal
+                        and builder.metadata_workspace.smallq.block_table is not None
+                        and builder.metadata_workspace.smallq.seq_lens is not None
+                        and builder.metadata_workspace.smallq.query_start_loc
+                        is not None
+                    ):
+                        sm70_prepare_smallq_decode_metadata(
+                            builder.metadata_workspace.smallq.block_table,
+                            builder.metadata_workspace.smallq.seq_lens,
+                            builder.metadata_workspace.smallq.query_start_loc,
+                            bt,
+                            sl,
+                            qsl,
+                            num_reqs=num_reqs,
+                            num_query_tokens=num_tokens,
+                            real_num_query_tokens=num_tokens,
+                        )
             self._draft_metadata_graphs[num_reqs, num_tokens] = graph
-        logger.info("SM70 DFlash2 paged graph metadata refresh captured: %s.", shapes)
+        logger.info(
+            "SM70 DFlash2 paged graph metadata refresh captured (causal=%s): %s.",
+            has_causal,
+            shapes,
+        )
 
     def _refresh_draft_graph_metadata(self, num_reqs: int, num_tokens: int) -> bool:
         graph = self._draft_metadata_graphs.get((num_reqs, num_tokens))
         if graph is None:
             return False
+        # Keep dynamic partition count synchronized with current max_seq_len if used.
+        for _gid, builder in getattr(self, "_draft_metadata_builders", ()):
+            active_parts = getattr(builder, "_decode_active_num_partitions", None)
+            if active_parts is not None:
+                from vllm.v1.attention.backends.flash_v100 import routing as _routing
+
+                hint = max(1, int(getattr(self, "draft_max_seq_len", 1) or 1))
+                ps = _routing.decode_partition_size_for_metadata(
+                    hint, policy=builder._graph_policy
+                )
+                active_parts.fill_(max(1, (hint + ps - 1) // ps))
         # prepare_dflash_inputs refreshes real rows and zeroes padded seq_lens.
         # Copy the entire captured batch so shrinking batches cannot retain
         # another request's metadata from a previous replay.
@@ -1350,17 +1386,20 @@ class DFlash2Speculator(DFlashSpeculator):
         if (
             assist is None
             or input_batch.has_structured_output_reqs
+            or self.vllm_config.scheduler_config.async_scheduling
             or output_copy_event is None
             or sampled_token_ids_cpu is None
             or num_sampled_tokens_cpu is None
             or all_token_ids_cpu is None
         ):
+            # Host ngram_assist requires exact committed lengths and cannot
+            # safely race async-scheduled UVA token writes across TP ranks (#1173).
             return False
 
-        # The copy stream only depends on target sampling. The main stream can
-        # materialize DFlash context K/V while the host waits here, so lookup
-        # does not serialize the context projection.
+        # Ensure both output copy and main-stream UVA token writes are visible
+        # on CPU before inspecting all_token_ids_cpu (#1173).
         output_copy_event.synchronize()
+        torch.cuda.current_stream().synchronize()
         num_reqs = input_batch.num_reqs
         num_draft_tokens = input_batch.num_draft_tokens_per_req
         if num_draft_tokens is None:
@@ -1383,6 +1422,16 @@ class DFlash2Speculator(DFlashSpeculator):
         )
         self._ngram_rounds += 1
         skip_query = num_reqs > 0 and full_hits == num_reqs
+        if self.vllm_config.parallel_config.tensor_parallel_size > 1:
+            # All TP ranks must agree on skip_query before skipping the draft
+            # forward / TP all-reduces, otherwise peer ranks deadlock (#1173).
+            from torch import distributed as dist
+
+            from vllm.distributed.parallel_state import get_tp_group
+
+            agree = torch.tensor(int(skip_query), dtype=torch.int32)
+            dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=get_tp_group().cpu_group)
+            skip_query = bool(agree.item())
         self._ngram_num_hits = full_hits if skip_query else 0
         if skip_query:
             self._ngram_tokens[:num_reqs].copy_(

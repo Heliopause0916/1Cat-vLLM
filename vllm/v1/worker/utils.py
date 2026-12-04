@@ -89,25 +89,38 @@ def _shared_replica_host_pool(pool_size: int, device: torch.device):
         return None
     parallel = config.parallel_config
     tp = parallel.tensor_parallel_size
-    if (
-        parallel.pipeline_parallel_size != 1
-        or parallel.data_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-    ):
+    dcp = parallel.decode_context_parallel_size
+    if parallel.pipeline_parallel_size != 1 or parallel.data_parallel_size != 1:
         return None
     try:
         kv_heads = config.model_config.get_total_num_kv_heads()
     except Exception:  # noqa: BLE001 - models without a KV head count
         return None
-    if tp <= 1 or kv_heads >= tp or tp % kv_heads:
+    # Under DCP >= 1, ranks hold (kv_head_idx, dcp_rank) shards. Ranks only
+    # write identical KV history when the same (kv_head_idx, dcp_rank) pair is
+    # replicated across multiple TP ranks (i.e. tp // dcp > kv_heads).
+    unique_shards = kv_heads * dcp
+    if tp <= 1 or unique_shards >= tp or tp % unique_shards:
         return None
     group = get_tp_group()
-    replicas = tp // kv_heads
+    replicas = tp // unique_shards
     rank = group.rank_in_group
-    leader = rank % replicas == 0
+    if dcp == 1:
+        shard_id = rank // replicas
+        leader = rank % replicas == 0
+    else:
+        # TP ranks partition into kv_heads contiguous head groups of size
+        # (tp // kv_heads), and within each head group dcp ranks stripe across
+        # context partitions: replica ranks share (head_group, rank % dcp).
+        ranks_per_kv_head = tp // kv_heads
+        head_group = rank // ranks_per_kv_head
+        in_head = rank % ranks_per_kv_head
+        dcp_slot = in_head % dcp
+        shard_id = head_group * dcp + dcp_slot
+        leader = (in_head // dcp) == 0
     tokens = [uuid.uuid4().hex if rank == 0 else None]
     dist.broadcast_object_list(tokens, src=group.ranks[0], group=group.cpu_group)
-    path = f"/dev/shm/vllm-host-kv-{tokens[0]}-{rank // replicas}"
+    path = f"/dev/shm/vllm-host-kv-{tokens[0]}-{shard_id}"
     created = False
     try:
         if leader:
@@ -1082,6 +1095,46 @@ class KVBlockZeroer:
             idx,
             BLOCK_SIZE=blk_size,
         )
+        # Defensive invalidation of host-KV GPU page caches and hot caches for
+        # zeroed logical blocks so recycled pages never serve stale entries (#1522).
+        if self._host_kv_owners:
+            for host_kv, _group_mask, host_ratio in self._host_kv_owners:
+                phys_blocks: list[int] = []
+                for blk in block_ids:
+                    if blk >= 0:
+                        base = int(blk) * host_ratio
+                        for r in range(host_ratio):
+                            phys_blocks.append(base + r)
+                if phys_blocks:
+                    if hasattr(host_kv, "sync_pending_d2h"):
+                        host_kv.sync_pending_d2h()
+                    if hasattr(host_kv, "invalidate_gpu_page_cache"):
+                        host_kv.invalidate_gpu_page_cache(phys_blocks)
+        if self._hot_inv_meta is not None:
+            (
+                ps_ptrs,
+                tag_ptrs,
+                stamp_ptrs,
+                pages_per_blk,
+                hot_nblocks,
+                hot_masks,
+                hot_chunks,
+                page_chunk,
+                n_owners,
+            ) = self._hot_inv_meta
+            z_grp = torch.zeros(n_blocks, dtype=torch.int64, device=self.device)
+            _invalidate_hot_kv_blocks_kernel[(n_blocks, n_owners, hot_chunks)](
+                ps_ptrs,
+                tag_ptrs,
+                stamp_ptrs,
+                pages_per_blk,
+                hot_nblocks,
+                hot_masks,
+                idx,
+                z_grp,
+                HAS_PAIR_GROUPS=False,
+                PAGE_CHUNK=page_chunk,
+            )
 
     def warmup_kernel(self) -> bool:
         """JIT the zero/copy/invalidation kernels before the first real step."""
@@ -1446,10 +1499,15 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
 
         impl = getattr(layer, "impl", None)
         if impl is not None:
-            if hasattr(impl, "_k_scale_cache"):
-                impl._k_scale_cache = None
-            if hasattr(impl, "_v_scale_cache"):
-                impl._v_scale_cache = None
+            for attr in (
+                "_key_cache_view",
+                "_value_cache_view",
+                "_k_scale_cache",
+                "_v_scale_cache",
+                "_pth_cache_key",
+            ):
+                if hasattr(impl, attr):
+                    setattr(impl, attr, None)
 
 
 def is_residual_scattered_for_sp(

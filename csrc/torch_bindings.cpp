@@ -739,7 +739,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("sm70_fp16_masked_head_out", torch::kCUDA,
            &sm70_fp16_masked_head_out);
   ops.def("sm70_fp16_head_vocab_revision() -> int",
-          []() -> int64_t { return 2; });
+          []() -> int64_t { return 3; });
 
   ops.def(
       "fp8_qpn8_prepare_sm70(Tensor qweight, Tensor scales, str? "
@@ -943,6 +943,21 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor(a!) y_slots, bool x_slot_major, int num_tokens, int splitk, "
       "int nacc, int scale_mode) -> ()");
   ops.impl("skinny_moe_qpn_sm70", torch::kCUDA, &skinny_moe_qpn_sm70);
+
+  ops.def(
+      "skinny_moe_qpn_prefill_sm70(Tensor(a!) output, Tensor x, "
+      "Tensor topk_ids, Tensor topk_weights, Tensor w1_codes, "
+      "Tensor w1_scales, Tensor g1, Tensor w2_codes, Tensor w2_scales, "
+      "Tensor g2, Tensor(b!) ws_counts, Tensor(c!) ws_offsets, "
+      "Tensor(d!) ws_cursors, Tensor(e!) ws_sorted_tok, "
+      "Tensor(f!) ws_sorted_wt, Tensor(g!) ws_tile_exp, "
+      "Tensor(h!) ws_tile_start, Tensor(i!) ws_tile_count, "
+      "Tensor(j!) ws_num_tiles, Tensor(k!) ws_act, "
+      "Tensor(l!) ws_accum_f32, int scale_mode, "
+      "Tensor? shared_out=None, Tensor? shared_gate_logits=None, "
+      "bool scale_0125=False) -> ()");
+  ops.impl("skinny_moe_qpn_prefill_sm70", torch::kCUDA,
+           &skinny_moe_qpn_prefill_sm70);
 
   ops.def(
       "nvfp4_qpn2_gated_sm70_out(Tensor(a!) out, Tensor input, Tensor codes, "

@@ -106,6 +106,7 @@ _PP_RECV_SIDE = _PP_RANK0 and envs.VLLM_V41_PP_RECV_SIDE == "1"
 # Overlap a stage's PP send with its next forward (wait two steps later, the
 # send reads a copy). Requires VLLM_V41_PP_RANK0. Default off.
 _PP_SEND_DEFER = _PP_RANK0 and envs.VLLM_V41_PP_SEND_DEFER == "1"
+_PP_PF_FP16 = _PP_RANK0 and envs.VLLM_V41_PP_PF_FP16 == "1"
 # VLLM_V41_INLINE_DRAFTS=1 (default off): the last PP stage returns its drafts
 # with the sampled output (engine/core.py uses them instead of an RPC). Exact
 # for one request under synchronous scheduling; #1371 is the general form.
@@ -729,11 +730,15 @@ class Worker(WorkerBase):
         # headroom (e.g. V1 decode-only graphs or small scaled_peak ratios).
         min_graph_floor = (384 if spec is not None else 256) << 20
         max_capture = max(compilation.cudagraph_capture_sizes or [0])
-        if max_capture <= decode_width:
+        if (
+            not compilation.cudagraph_mode.has_piecewise_cudagraphs()
+            or max_capture <= decode_width
+        ):
             logger.info(
                 "Reserving %.2f GiB baseline for decode CUDA graph pools "
-                "(max_capture=%d <= decode_width=%d) before sizing the KV cache.",
+                "(mode=%s, max_capture=%d, decode_width=%d) before sizing KV cache.",
                 min_graph_floor / 2**30,
+                compilation.cudagraph_mode,
                 max_capture,
                 decode_width,
             )
@@ -911,13 +916,10 @@ class Worker(WorkerBase):
                 if self.use_v2_model_runner and current_platform.is_device_capability(
                     70
                 ):
-                    from vllm.v1.worker.gpu.cudagraph_utils import (
-                        get_sm70_cudagraph_memory_reserve,
-                    )
-
-                    cudagraph_memory_estimate = get_sm70_cudagraph_memory_reserve(
-                        self.vllm_config.compilation_config.cudagraph_mode,
-                        language_peak_increase,
+                    # Use size-aware graph reservation instead of double-counting
+                    # 100% of the 8K-token prefill activation peak (#1499).
+                    cudagraph_memory_estimate = self._prefill_graph_reserve(
+                        language_peak_increase
                     )
                     logger.info(
                         "SM70 graph memory reserve before KV allocation: %.2f GiB",
@@ -1109,6 +1111,65 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
+    def measure_extensible_kv_cache_extra_blocks(self) -> int:
+        """Measure post-warmup VRAM headroom reclaimable via CUDA VMM."""
+        if (
+            self.model_runner is None
+            or not hasattr(self.model_runner, "max_extensible_kv_cache_extra_blocks")
+            or getattr(self.model_runner, "_vmm_kv_state", None) is None
+            or not hasattr(self, "init_snapshot")
+            or not hasattr(self, "requested_memory")
+        ):
+            return 0
+        torch.accelerator.synchronize()
+        gc.collect()
+        torch.accelerator.empty_cache()
+        free_after_warmup = int(torch.cuda.mem_get_info(self.device)[0])
+        actual_used = max(0, int(self.init_snapshot.free_memory) - free_after_warmup)
+        # Two independent upper bounds:
+        # 1. Stay within the user's gpu_memory_utilization cap while keeping
+        #    transient activation headroom inside that budget.
+        # 2. Keep the profiled transient activation peak + 256 MiB margin
+        #    physically free on the GPU (free_after_warmup - safety_reserve).
+        safety_reserve = int(getattr(self, "peak_activation_memory", 0)) + (256 << 20)
+        budget_remaining = int(self.requested_memory) - actual_used - safety_reserve
+        reclaimable = max(0, min(budget_remaining, free_after_warmup - safety_reserve))
+        extra_blocks = self.model_runner.max_extensible_kv_cache_extra_blocks(
+            reclaimable
+        )
+        logger.info(
+            "VMM KV post-warmup probe: free=%.2f GiB, actual_used=%.2f GiB, "
+            "requested=%.2f GiB, reserve=%.2f GiB, reclaimable=%.2f GiB -> +%d blocks",
+            free_after_warmup / (1 << 30),
+            actual_used / (1 << 30),
+            self.requested_memory / (1 << 30),
+            safety_reserve / (1 << 30),
+            reclaimable / (1 << 30),
+            extra_blocks,
+        )
+        return extra_blocks
+
+    def expand_extensible_kv_cache(self, extra_blocks: int) -> bool:
+        if self.model_runner is None or not hasattr(
+            self.model_runner, "expand_extensible_kv_cache"
+        ):
+            return False
+        ok = bool(self.model_runner.expand_extensible_kv_cache(extra_blocks))
+        if ok:
+            self.cache_config.num_gpu_blocks = (
+                self.model_runner.kv_cache_config.num_blocks
+            )
+        return ok
+
+    def rollback_extensible_kv_cache(self) -> None:
+        if self.model_runner is not None and hasattr(
+            self.model_runner, "rollback_extensible_kv_cache"
+        ):
+            self.model_runner.rollback_extensible_kv_cache()
+            self.cache_config.num_gpu_blocks = (
+                self.model_runner.kv_cache_config.num_blocks
+            )
+
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         if self.vllm_config.kernel_config.topology_all_reduce.enabled and not getattr(
@@ -1286,9 +1347,29 @@ class Worker(WorkerBase):
         self._release_compile_artifact_records()
 
         return CompilationTimes(
-            language_model=self.compilation_config.compilation_time,
+            language_model=self._language_model_compilation_time(),
             encoder=self.compilation_config.encoder_compilation_time,
         )
+
+    def _language_model_compilation_time(self) -> float:
+        """Main compile time plus the specialized decode models' own time.
+
+        The SM70 decode-graph models compile with a copied compilation config,
+        so their time is not in the main config's counter.
+        """
+        total = self.compilation_config.compilation_time
+        if self.use_v2_model_runner:
+            models = [self.model_runner.model]
+            speculator = self.model_runner.speculator  # type: ignore[attr-defined]
+            if speculator is not None:
+                models.append(speculator.model)
+            for model in models:
+                get_specialized_time = getattr(
+                    model, "get_specialized_compilation_time", None
+                )
+                if get_specialized_time is not None:
+                    total += get_specialized_time()
+        return total
 
     def _warmup_multimodal_triton_kernels(self) -> None:
         """Pre-compile multimodal encoder Triton kernels before JIT monitoring."""
@@ -1721,6 +1802,30 @@ class Worker(WorkerBase):
         tp = get_tp_group()
         views = {key: value[:num_tokens] for key, value in buffers.tensors.items()}
         max_cg = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        use_pf_fp16 = (
+            _PP_PF_FP16
+            and num_tokens > max(256, max_cg)
+            and "hidden" in views
+            and views["hidden"].dtype == torch.float32
+            and views["hidden"].dim() == 3
+            and views["hidden"].shape[2] == 5120
+        )
+        fp32_hidden_dst = views["hidden"] if use_pf_fp16 else None
+        if use_pf_fp16:
+            h_shape = fp32_hidden_dst.shape
+            h_dev = fp32_hidden_dst.device
+            wire_views: dict[str, torch.Tensor] = {}
+            for key, value in views.items():
+                if key == "hidden":
+                    wire_views["hidden_q16"] = torch.empty(
+                        h_shape, dtype=torch.float16, device=h_dev
+                    )
+                    wire_views["hidden_sc"] = torch.empty(
+                        (h_shape[0], h_shape[1], 1), dtype=torch.float32, device=h_dev
+                    )
+                else:
+                    wire_views[key] = value
+            views = wire_views
         early_side: torch.cuda.Stream | None = None
         if _PP_RECV_SIDE and num_tokens <= 256:
             # Slot j is reused 4 receiving steps later. The side stream first
@@ -1769,6 +1874,8 @@ class Worker(WorkerBase):
                     views = {
                         key: torch.empty_like(value) for key, value in views.items()
                     }
+                    for v in views.values():
+                        v.record_stream(side)
                     handles = get_pp_group().irecv_tensor_dict_static(views)
             else:
                 views = {key: torch.zeros_like(value) for key, value in views.items()}
@@ -1809,7 +1916,17 @@ class Worker(WorkerBase):
                     value.copy_(tp.all_reduce(vf).to(torch.int32))
                 else:
                     tp.broadcast(value, src=0)
+            if use_pf_fp16 and fp32_hidden_dst is not None:
+                from vllm.models.deepseek_v41.native import load_v41sk
 
+                load_v41sk()
+                hq = tensor_dict.pop("hidden_q16")
+                hs = tensor_dict.pop("hidden_sc")
+                torch.ops.v41sk.pp_unpack_hidden_fp16(hq, hs, fp32_hidden_dst)
+                tensor_dict["hidden"] = fp32_hidden_dst
+
+        if use_pf_fp16 and fp32_hidden_dst is not None:
+            tensor_dict["hidden"] = fp32_hidden_dst
         return tensor_dict, handles, [_broadcast]
 
     @staticmethod
@@ -1987,23 +2104,40 @@ class Worker(WorkerBase):
         # the next stage's persistent graph-input buffer without CPU metadata.
         if _PP_RANK0:
             # Replicated across TP: only TP rank 0 sends, without metadata.
-            self._pp_send_work = (
-                get_pp_group().isend_tensor_dict_static(
-                    {
-                        # A private copy under VLLM_V41_PP_SEND_DEFER: the
-                        # hidden state lives in this stage's receive buffer,
-                        # which the next step's receive overwrites.
-                        key: (
-                            value[:num_scheduled_tokens].clone()
-                            if _PP_SEND_DEFER
-                            else value[:num_scheduled_tokens]
-                        )
-                        for key, value in output.tensors.items()
-                    }
+            if get_tp_group().rank_in_group == 0:
+                max_cg = (
+                    self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
                 )
-                if get_tp_group().rank_in_group == 0
-                else []
-            )
+                use_pf_fp16 = (
+                    _PP_PF_FP16
+                    and num_scheduled_tokens > max(256, max_cg)
+                    and "hidden" in output.tensors
+                    and output.tensors["hidden"].dtype == torch.float32
+                    and output.tensors["hidden"].dim() == 3
+                    and output.tensors["hidden"].shape[2] == 5120
+                )
+                send_dict: dict[str, torch.Tensor] = {}
+                if use_pf_fp16:
+                    from vllm.models.deepseek_v41.native import load_v41sk
+
+                    load_v41sk()
+                for key, value in output.tensors.items():
+                    v = value[:num_scheduled_tokens]
+                    if use_pf_fp16 and key == "hidden":
+                        h16 = torch.empty(v.shape, dtype=torch.float16, device=v.device)
+                        hsc = torch.empty(
+                            (v.shape[0], v.shape[1], 1),
+                            dtype=torch.float32,
+                            device=v.device,
+                        )
+                        torch.ops.v41sk.pp_pack_hidden_fp16(v.contiguous(), h16, hsc)
+                        send_dict["hidden_q16"] = h16
+                        send_dict["hidden_sc"] = hsc
+                    else:
+                        send_dict[key] = v.clone() if _PP_SEND_DEFER else v
+                self._pp_send_work = get_pp_group().isend_tensor_dict_static(send_dict)
+            else:
+                self._pp_send_work = []
             if v41_trace.ENABLED:
                 v41_trace.mark("sent")
         elif static_transfer:
@@ -2328,21 +2462,22 @@ def init_worker_distributed_environment(
     if parallel_config.distributed_timeout_seconds is not None:
         timeout = timedelta(seconds=parallel_config.distributed_timeout_seconds)
 
-    init_distributed_environment(
-        parallel_config.world_size,
-        rank,
-        init_method,
-        local_rank,
-        backend,
-        timeout,
-    )
+    with set_current_vllm_config(vllm_config):
+        init_distributed_environment(
+            parallel_config.world_size,
+            rank,
+            init_method,
+            local_rank,
+            backend,
+            timeout,
+        )
 
-    ensure_model_parallel_initialized(
-        parallel_config.tensor_parallel_size,
-        parallel_config.pipeline_parallel_size,
-        parallel_config.prefill_context_parallel_size,
-        parallel_config.decode_context_parallel_size,
-    )
+        ensure_model_parallel_initialized(
+            parallel_config.tensor_parallel_size,
+            parallel_config.pipeline_parallel_size,
+            parallel_config.prefill_context_parallel_size,
+            parallel_config.decode_context_parallel_size,
+        )
 
     # Init ec connector here before KV caches init
     # NOTE: We do not init KV caches for Encoder-only instance in EPD disagg mode

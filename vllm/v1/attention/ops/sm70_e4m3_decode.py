@@ -22,6 +22,7 @@ from vllm.v1.attention.kv_codecs import (
     resolve_kv_codec,
 )
 from vllm.v1.attention.ops.sm70_grouped_long import (
+    _CAPTURED_WORKSPACE_IDS,
     _WORKSPACES,
     context_table_supported,
     long_attention_capability,
@@ -108,17 +109,19 @@ def wrap_e4m3_decode_attention(fallback):
         return fallback
     operator, manifest = resolve_long_attention()
     int8_operator = builtin_int8_pth_attention()
-    if (operator is None or manifest is None) and int8_operator is None:
-        return fallback
-    if manifest is None:
+    e4m3_ready = (
+        operator is not None
+        and manifest is not None
+        and manifest.get("query_rows_revision", 1) >= 2
+    )
+    if not e4m3_ready and int8_operator is None:
         return fallback
 
-    capability = long_attention_capability(manifest)
-    max_batch_size = long_attention_max_batch_size(manifest)
-    parallel_kv_heads = manifest.get("kv_heads_revision", 0) >= 1
-    variable_rows = manifest.get("query_rows_revision", 1) >= 2
-    if not variable_rows:
-        return fallback
+    capability = long_attention_capability(manifest) if e4m3_ready else 262144
+    max_batch_size = long_attention_max_batch_size(manifest) if e4m3_ready else 256
+    parallel_kv_heads = (
+        manifest.get("kv_heads_revision", 0) >= 1 if e4m3_ready else True
+    )
 
     config = get_current_vllm_config_or_none()
     model = getattr(config, "model_config", None)
@@ -159,8 +162,13 @@ def wrap_e4m3_decode_attention(fallback):
 
         codec = resolve_kv_codec(kv_cache_dtype)
         is_int8_pth = codec is INT8_PER_TOKEN_HEAD and int8_operator is not None
-        is_e4m3 = codec is FP8_E4M3 and operator is not None
+        is_e4m3 = codec is FP8_E4M3 and e4m3_ready
         expected_storage = torch.int8 if is_int8_pth else torch.uint8
+        page_ok = (
+            long_attention_page_supported(int(k.shape[1]), manifest)
+            if (is_e4m3 and manifest is not None)
+            else int(k.shape[1]) == 16
+        )
 
         if not (
             not extra_args
@@ -208,7 +216,7 @@ def wrap_e4m3_decode_attention(fallback):
                     and v_scale > 0
                 )
             )
-            and long_attention_page_supported(int(k.shape[1]), manifest)
+            and page_ok
             and context_table_supported(table, int(k.shape[1]), capability)
             and _kv_layout_supported(k, v, expected_storage)
         ):
@@ -241,23 +249,35 @@ def wrap_e4m3_decode_attention(fallback):
                 **kwargs,
             )
 
-        stream = torch.cuda.current_stream(q.device).cuda_stream
-        ws_tag = "int8_pth_v1" if is_int8_pth else manifest["source_sha256"]
-        key = (ws_tag, bucket, 80, q.device, stream)
+        ws_tag = (
+            "int8_pth_v1"
+            if is_int8_pth
+            else (manifest["source_sha256"] if manifest is not None else "e4m3")
+        )
+        key = (ws_tag, 80, q.device)
         bank = _WORKSPACES.setdefault(key, [])
         panels = batch_size * (
             int(k.shape[2]) if (is_int8_pth or parallel_kv_heads) else 1
         )
+        capturing = torch.cuda.is_current_stream_capturing()
         for partial_buf, lse_buf in bank:
             if partial_buf.shape[0] >= panels:
+                if capturing:
+                    _CAPTURED_WORKSPACE_IDS.add(id(partial_buf))
                 break
         else:
+            if not capturing:
+                bank[:] = [
+                    pair for pair in bank if id(pair[0]) in _CAPTURED_WORKSPACE_IDS
+                ]
             partial_buf = torch.empty(
                 (panels, 80, 8, 6, 256), dtype=torch.float32, device=q.device
             )
             lse_buf = torch.empty(
                 (panels, 80, 8, 6, 2), dtype=torch.float32, device=q.device
             )
+            if capturing:
+                _CAPTURED_WORKSPACE_IDS.add(id(partial_buf))
             bank.append((partial_buf, lse_buf))
         if panels == 1:
             partial_view, lse_view = partial_buf[0], lse_buf[0]

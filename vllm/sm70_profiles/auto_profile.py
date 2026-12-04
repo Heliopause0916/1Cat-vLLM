@@ -26,6 +26,19 @@ _GIB = 1024**3
 _DEFAULT_BLOCK_SIZE = 2048
 
 
+def _cpu_supports_mwaitx() -> bool:
+    """Return True only on AMD CPUs with hardware mwaitx support (#852).
+
+    On Intel CPUs without mwaitx, csrc/spinloop.cpp falls back to a tight
+    Python-callback loop that thrashes the GIL against WorkerAsyncOutputCopy.
+    """
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "AuthenticAMD" in cpuinfo and "mwaitx" in cpuinfo
+
+
 @dataclass
 class SM70AutoProfileReport:
     enabled: bool = False
@@ -96,9 +109,12 @@ def detect_sm70_model_family(model_config: Any) -> str:
     model_type = str(getattr(text, "model_type", "") or "").lower()
     model_name = str(getattr(model_config, "model", "") or "").lower()
 
-    if architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"} or (
-        "qwen4_exp" in model_type
-    ):
+    if architectures & {
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+    } or ("qwen4_exp" in model_type or "qwen4_moe" in model_type):
         return "qwen38_flash_next"
 
     layer_types = getattr(text, "layer_types", None) or []
@@ -226,12 +242,21 @@ def resolve_sm70_auto_profile(
             report.applied_defaults[f"kernel_config.{kc_field}"] = new_val
 
     # 1. Global SM70 baseline (zero env vars required).
-    if getattr(engine_args, "attention_backend", None) is None and (
-        "attention_backend" not in explicit_flags
+    attn_cfg_backend = getattr(
+        getattr(engine_args, "attention_config", None), "backend", None
+    )
+    if (
+        getattr(engine_args, "attention_backend", None) is None
+        and attn_cfg_backend is None
+        and "attention_backend" not in explicit_flags
     ):
         _apply("attention_backend", "FLASH_ATTN_V100")
 
-    if tp > 1:
+    if tp > 1 and _cpu_supports_mwaitx():
+        # Only auto-enable VLLM_USE_SPINLOOP_EXT on AMD CPUs with mwaitx.
+        # On Intel CPUs without mwaitx, the spinloop extension falls back to a
+        # tight Python-callback loop that thrashes the GIL against
+        # WorkerAsyncOutputCopy under async_scheduling (#852).
         _set_env_default("VLLM_USE_SPINLOOP_EXT", "1", report)
 
     # Align with 1Cat Studio V100 idle-power saving: on driver >= 580, heuristic
@@ -270,23 +295,38 @@ def resolve_sm70_auto_profile(
     # 2. Auto-enable native MTP4 on Qwen3.8-27B servers when embedded MTP layers
     # exist and the user has not explicitly configured/disabled speculation.
     spec_cfg = getattr(engine_args, "speculative_config", None)
-    mtp_opt_out = os.getenv(
-        "VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS", ""
-    ).strip().lower() in (
-        "0",
-        "false",
-        "no",
-        "off",
+    has_spec_cli = bool(
+        getattr(engine_args, "spec_method", None)
+        or getattr(engine_args, "spec_model", None)
+        or getattr(engine_args, "spec_tokens", None)
+        or (explicit_flags & {"spec_method", "spec_model", "spec_tokens"})
+    )
+    mtp_opt_out = (
+        os.getenv("VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS", "").strip().lower()
+        in ("0", "false", "no", "off")
+        or os.getenv("VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS", "").strip().lower()
+        in ("1", "true", "yes", "on")
+        or os.getenv("VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS", "").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    _text_cfg_spec = getattr(model_config, "hf_text_config", None)
+    _is_qwen4_moe_spec = bool(
+        set(getattr(model_config, "architectures", ()) or ())
+        & {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"}
+        or "qwen4_moe" in str(getattr(_text_cfg_spec, "model_type", "") or "").lower()
     )
     if (
         spec_cfg is None
-        and family == "qwen38_27b"
+        and not has_spec_cli
+        and (
+            (family == "qwen38_27b" and not getattr(model_config, "is_moe", False))
+            or (family == "qwen38_flash_next" and _is_qwen4_moe_spec)
+        )
         and is_server
         and not mtp_opt_out
         and "speculative_config" not in explicit_flags
-        and not getattr(model_config, "is_moe", False)
     ):
-        text_cfg = getattr(model_config, "hf_text_config", None)
+        text_cfg = _text_cfg_spec
         mtp_layers = int(
             getattr(text_cfg, "mtp_num_hidden_layers", 0)
             or getattr(text_cfg, "num_nextn_predict_layers", 0)
@@ -302,6 +342,33 @@ def resolve_sm70_auto_profile(
             }
             engine_args.speculative_config = spec_cfg
             report.applied_defaults["speculative_config"] = "mtp4"
+    elif (
+        spec_cfg is None
+        and family == "inkling2"
+        and is_server
+        and not mtp_opt_out
+        and not has_spec_cli
+        and "speculative_config" not in explicit_flags
+    ):
+        text_cfg = getattr(model_config, "hf_text_config", None)
+        hf_cfg = getattr(model_config, "hf_config", None)
+        mtp_cfg = getattr(text_cfg, "mtp_config", None) or getattr(
+            hf_cfg, "mtp_config", None
+        )
+        if mtp_cfg:
+            block_sz = (
+                int(mtp_cfg.get("block_size", 8))
+                if isinstance(mtp_cfg, dict)
+                else int(getattr(mtp_cfg, "block_size", 8) or 8)
+            )
+            num_spec = max(1, block_sz - 1)
+            spec_cfg = {
+                "method": "dspark",
+                "num_speculative_tokens": num_spec,
+                "draft_sample_method": "probabilistic",
+            }
+            engine_args.speculative_config = spec_cfg
+            report.applied_defaults["speculative_config"] = f"dspark{num_spec}"
 
     # 2b. Complete partial --speculative-config cleanly (e.g. only {"model": "..."}).
     if isinstance(spec_cfg, dict):
@@ -312,7 +379,16 @@ def resolve_sm70_auto_profile(
                 report.applied_defaults["speculative_config.method"] = inferred
 
         spec_method = spec_cfg.get("method")
-        if spec_method == "dflash":
+        if spec_method == "dspark":
+            if "num_speculative_tokens" not in spec_cfg:
+                spec_cfg["num_speculative_tokens"] = 7
+                report.applied_defaults["speculative_config.num_speculative_tokens"] = 7
+            if "draft_sample_method" not in spec_cfg:
+                spec_cfg["draft_sample_method"] = "probabilistic"
+                report.applied_defaults["speculative_config.draft_sample_method"] = (
+                    "probabilistic"
+                )
+        elif spec_method == "dflash":
             if "num_speculative_tokens" not in spec_cfg:
                 spec_cfg["num_speculative_tokens"] = 7
                 report.applied_defaults["speculative_config.num_speculative_tokens"] = 7
@@ -334,7 +410,11 @@ def resolve_sm70_auto_profile(
                 report.applied_defaults["speculative_config.enforce_eager"] = False
         elif spec_method == "mtp":
             if "num_speculative_tokens" not in spec_cfg:
-                default_k = 5 if family == "qwen38_flash_next" else 4
+                default_k = (
+                    4
+                    if _is_qwen4_moe_spec
+                    else (5 if family == "qwen38_flash_next" else 4)
+                )
                 spec_cfg["num_speculative_tokens"] = default_k
                 report.applied_defaults["speculative_config.num_speculative_tokens"] = (
                     default_k
@@ -378,12 +458,29 @@ def resolve_sm70_auto_profile(
             and "mamba_block_size" not in explicit_flags
             and getattr(engine_args, "mamba_cache_mode", None) == "align"
         ):
-            _apply("block_size", _DEFAULT_BLOCK_SIZE)
-            _apply("mamba_block_size", _DEFAULT_BLOCK_SIZE)
+            # Compact Qwen4-35B-A3B on 16 GiB cards with DFlash2 needs finer
+            # 1024-token blocks so KV pools stay deep enough for C=8 without
+            # starving concurrent requests.
+            _text_bs = getattr(model_config, "hf_text_config", None)
+            _hid_bs = int(getattr(_text_bs, "hidden_size", 0) or 0)
+            _spec_bs = getattr(engine_args, "speculative_config", None)
+            _is_df_bs = isinstance(_spec_bs, dict) and _spec_bs.get("method") in (
+                "dflash",
+                "dflash2",
+            )
+            _target_bs = (
+                1024
+                if (vram_tier == "16gb" and 0 < _hid_bs <= 2048 and _is_df_bs)
+                else _DEFAULT_BLOCK_SIZE
+            )
+            _apply("block_size", _target_bs)
+            _apply("mamba_block_size", _target_bs)
             engine_args._auto_hybrid_mamba_block_size = True
 
         target_batched = 2048 if vram_tier == "16gb" else 4096
-        if _can_set(
+        if getattr(
+            engine_args, "enable_chunked_prefill", None
+        ) is not False and _can_set(
             "max_num_batched_tokens",
             getattr(engine_args, "max_num_batched_tokens", None),
             None,
@@ -398,8 +495,14 @@ def resolve_sm70_auto_profile(
             )
             _apply("max_num_seqs", target_seqs)
 
-        if is_server and _can_set(
-            "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+        if (
+            is_server
+            and not getattr(
+                getattr(engine_args, "reasoning_config", None), "reasoning_parser", ""
+            )
+            and _can_set(
+                "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+            )
         ):
             _apply("reasoning_parser", "qwen3")
 
@@ -408,7 +511,8 @@ def resolve_sm70_auto_profile(
             "dflash",
             "dflash2",
         ):
-            default_util = CacheConfig.gpu_memory_utilization
+            raw_util = CacheConfig.gpu_memory_utilization
+            default_util = getattr(raw_util, "default", raw_util)
             if _can_set(
                 "gpu_memory_utilization",
                 getattr(engine_args, "gpu_memory_utilization", default_util),
@@ -458,19 +562,56 @@ def resolve_sm70_auto_profile(
             and "mamba_block_size" not in explicit_flags
             and getattr(engine_args, "mamba_cache_mode", None) == "align"
         ):
-            _apply("block_size", _DEFAULT_BLOCK_SIZE)
-            _apply("mamba_block_size", _DEFAULT_BLOCK_SIZE)
+            # Compact Qwen4-35B-A3B on 16 GiB cards with DFlash2 needs finer
+            # 1024-token blocks so KV pools stay deep enough for C=8 without
+            # starving concurrent requests.
+            _text_bs = getattr(model_config, "hf_text_config", None)
+            _hid_bs = int(getattr(_text_bs, "hidden_size", 0) or 0)
+            _spec_bs = getattr(engine_args, "speculative_config", None)
+            _is_df_bs = isinstance(_spec_bs, dict) and _spec_bs.get("method") in (
+                "dflash",
+                "dflash2",
+            )
+            _target_bs = (
+                1024
+                if (vram_tier == "16gb" and 0 < _hid_bs <= 2048 and _is_df_bs)
+                else _DEFAULT_BLOCK_SIZE
+            )
+            _apply("block_size", _target_bs)
+            _apply("mamba_block_size", _target_bs)
             engine_args._auto_hybrid_mamba_block_size = True
 
-        if tp == 4 and _can_set(
-            "decode_context_parallel_size",
-            getattr(engine_args, "decode_context_parallel_size", 1),
-            1,
+        text = getattr(model_config, "hf_text_config", None)
+        hidden_size = int(getattr(text, "hidden_size", 0) or 0)
+        hc_count = int(getattr(text, "hc_count", 0) or 0)
+        hc_lowrank = int(getattr(text, "hc_lowrank", 0) or 0)
+        is_sharded_hc_shape = (hc_count, hidden_size, hc_lowrank) in (
+            (4, 2560, 320),
+            (4, 2048, 256),
+        )
+        # Qwen4-35B-A3B (hidden_size <= 2048) has ~24.5 GiB total GPU weights
+        # (~6.37 GiB/rank on TP4), so both 16 GiB and 32 GiB V100 cards have
+        # abundant HBM2 VRAM for device QSA KV without host-KV PCIe overhead
+        # or DCP2 allgather latency; host RAM stays dedicated to FP8 PLE.
+        is_compact_qwen4_32gb = (
+            vram_tier in ("16gb", "32gb") and 0 < hidden_size <= 2048
+        )
+
+        if (
+            tp == 4
+            and not is_compact_qwen4_32gb
+            and _can_set(
+                "decode_context_parallel_size",
+                getattr(engine_args, "decode_context_parallel_size", 1),
+                1,
+            )
         ):
             _apply("decode_context_parallel_size", 2)
 
         target_batched = 2048 if vram_tier == "16gb" else 8192
-        if _can_set(
+        if getattr(
+            engine_args, "enable_chunked_prefill", None
+        ) is not False and _can_set(
             "max_num_batched_tokens",
             getattr(engine_args, "max_num_batched_tokens", None),
             None,
@@ -485,77 +626,206 @@ def resolve_sm70_auto_profile(
             )
             _apply("max_num_seqs", target_seqs)
 
-        if is_server and _can_set(
-            "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+        if (
+            is_server
+            and not getattr(
+                getattr(engine_args, "reasoning_config", None), "reasoning_parser", ""
+            )
+            and _can_set(
+                "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+            )
         ):
             _apply("reasoning_parser", "qwen3")
 
         # Tiered QSA Host KV budgets based on real physical RAM (never swap) + VRAM.
-        _apply_kc("qsa_host_kv", True, False)
-        _apply_kc("qsa_host_kv_dtype", "int8_per_token_head", "fp8_e4m3")
-        _apply_kc("qsa_host_kv_draft_dtype", "int8_per_token_head", "float16")
-        _apply_kc("qsa_host_kv_hot_dtype", "int8_per_token_head", "auto")
-        _apply_kc("qsa_host_kv_trim_warmup_cache", True, None)
+        if not is_compact_qwen4_32gb and tp >= 2:
+            _apply_kc("qsa_host_kv", True, False)
+            _apply_kc("qsa_host_kv_dtype", "int8_per_token_head", "fp8_e4m3")
+            _apply_kc("qsa_host_kv_draft_dtype", "int8_per_token_head", "float16")
+            _apply_kc("qsa_host_kv_hot_dtype", "int8_per_token_head", "auto")
+            _apply_kc("qsa_host_kv_trim_warmup_cache", True, None)
+        is_qwen4_moe = bool(
+            set(getattr(model_config, "architectures", ()) or ())
+            & {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"}
+            or "qwen4_moe" in str(getattr(text, "model_type", "") or "").lower()
+        )
+        spec_cfg_cur = getattr(engine_args, "speculative_config", None)
+        is_dflash_spec = isinstance(spec_cfg_cur, dict) and spec_cfg_cur.get(
+            "method"
+        ) in (
+            "dflash",
+            "dflash2",
+        )
+        if is_compact_qwen4_32gb and is_dflash_spec and isinstance(spec_cfg_cur, dict):
+            # Verified lossless + VRAM-safe defaults for Qwen4-35B-A3B + DFlash2
+            # on 4x16 GiB V100: sharded selector codebook saves ~191 MiB/GPU while
+            # qpn8_rerank preserves exact FP32 candidate rerank (+0.45 AL).
+            if vram_tier == "16gb":
+                raw_util = CacheConfig.gpu_memory_utilization
+                default_util = getattr(raw_util, "default", raw_util)
+                if _can_set(
+                    "gpu_memory_utilization",
+                    getattr(engine_args, "gpu_memory_utilization", default_util),
+                    default_util,
+                ):
+                    _apply("gpu_memory_utilization", 0.88)
+            if (
+                "kv_cache_dtype" not in spec_cfg_cur
+                or spec_cfg_cur.get("kv_cache_dtype") == "auto"
+            ):
+                spec_cfg_cur["kv_cache_dtype"] = "float16"
+                report.applied_defaults["speculative_config.kv_cache_dtype"] = "float16"
+            dflash2_opts = spec_cfg_cur.get("sm70_dflash2")
+            if dflash2_opts is None:
+                dflash2_opts = {}
+                spec_cfg_cur["sm70_dflash2"] = dflash2_opts
+            if isinstance(dflash2_opts, dict):
+                for k, v in (
+                    ("qpn8_rerank", False),
+                    ("sharded_context_fc", False),
+                    ("sharded_selector_codebook", True),
+                ):
+                    if k not in dflash2_opts:
+                        dflash2_opts[k] = v
+                        report.applied_defaults[
+                            f"speculative_config.sm70_dflash2.{k}"
+                        ] = v
+        if vram_tier == "32gb" and tp in (2, 4) and not is_dflash_spec:
+            # Lossless on target verification (full 248K FP16 head); trims
+            # draft-only QPN8 lm_head GEMM. For Qwen4 tiktoken.model, Chinese
+            # BPE IDs span up to ~144K, so keep 147456 (36864 rows/rank @ TP4:
+            # 100% EN+ZH+Code coverage, 40.6% smaller draft head, zero acc_len drop).
+            if is_qwen4_moe:
+                _apply_kc("sm70_draft_hot_vocab", 147456, 0)
+                _apply_kc("sm70_draft_hot_vocab_ids", "qwen4_bpe_special", "")
+            else:
+                _apply_kc("sm70_draft_hot_vocab", 65536, 0)
 
-        if tp == 4 and hw.interconnect != "pcie_no_p2p":
-            _apply_kc("hc_weight_storage", "sharded", None)
-        elif hw.interconnect == "pcie_no_p2p":
+        if tp == 4 and hw.interconnect == "nvlink" and is_sharded_hc_shape:
+            if hw.tp4_nvlink_hc_qualified is False:
+                _apply_kc("hc_weight_storage", "replicated", None)
+                if "kernel_config.hc_weight_storage" in report.applied_defaults:
+                    report.degradations.append(
+                        "nvlink_non_ring_tp4: selected replicated HC storage "
+                        "(requires >=2 direct NVLink peers per rank)"
+                    )
+            else:
+                _apply_kc("hc_weight_storage", "sharded", None)
+                if (
+                    kc is not None
+                    and "kernel_config.hc_weight_storage" in report.applied_defaults
+                ):
+                    kc.hc_weight_storage_auto = True
+        elif hw.interconnect in ("pcie_p2p", "pcie_no_p2p") or not is_sharded_hc_shape:
             _apply_kc("hc_weight_storage", "replicated", None)
 
         # Unknown host RAM conservatively maps to medium rather than high to avoid
         # unexpectedly allocating ~2 GiB GPU hot cache + giant pinned host pools.
-        if vram_tier == "32gb" and host_ram_tier == "high":
-            # 131K hot tokens (0.77 GiB across 12 QSA layers) + 131K prefill stage
-            # (130 MiB) + 16K draft hot cache (16 MiB) saves ~1.13 GiB/GPU vs 262K
-            # so 700+ history blocks (~1.4M tokens) fit cleanly at 0.89 util with
-            # >2 GiB safety headroom and zero hit-rate loss for <=131K contexts.
-            _apply_kc("qsa_host_kv_hot_tokens", 131072, 8192)
-            _apply_kc("qsa_host_kv_draft_hot_tokens", 16384, None)
-            _apply_kc("qsa_host_kv_prefill_stage_tokens", 131072, 0)
-            _apply_kc("qsa_host_kv_state_blocks", 176, 0)
-            _apply_kc("qsa_host_kv_history_blocks", 768, 0)
-        elif vram_tier == "32gb" and host_ram_tier in ("medium", "unknown"):
-            _apply_kc("qsa_host_kv_hot_tokens", 65536, 8192)
-            _apply_kc("qsa_host_kv_draft_hot_tokens", 16384, None)
-            _apply_kc("qsa_host_kv_prefill_stage_tokens", 131072, 0)
-            _apply_kc("qsa_host_kv_state_blocks", 88, 0)
-            _apply_kc("qsa_host_kv_history_blocks", 384, 0)
+        if not is_compact_qwen4_32gb and tp >= 2:
+            if vram_tier == "32gb" and host_ram_tier == "high":
+                # 262K hot tokens covers c=8 @ 64K (8 * 32K = 256K local under DCP=2)
+                # without PCIe miss thrashing, and 64K draft hot tokens (+48 MiB)
+                # eliminates 4-way set-associative conflicts at c=8 (8 * 2048 top-k).
+                _apply_kc("qsa_host_kv_hot_tokens", 262144, 8192)
+                _apply_kc("qsa_host_kv_draft_hot_tokens", 65536, None)
+                _apply_kc("qsa_host_kv_prefill_stage_tokens", 262144, 0)
+                _apply_kc("qsa_host_kv_state_blocks", 176, 0)
+                _apply_kc("qsa_host_kv_history_blocks", 768, 0)
+            elif vram_tier == "32gb" and host_ram_tier in ("medium", "unknown"):
+                _apply_kc("qsa_host_kv_hot_tokens", 65536, 8192)
+                _apply_kc("qsa_host_kv_draft_hot_tokens", 16384, None)
+                _apply_kc("qsa_host_kv_prefill_stage_tokens", 131072, 0)
+                _apply_kc("qsa_host_kv_state_blocks", 88, 0)
+                _apply_kc("qsa_host_kv_history_blocks", 384, 0)
+                report.degradations.append(
+                    f"host_ram_{host_ram_tier} ({hw.host_memory.usable_gib:.0f} GiB "
+                    "usable): scaled QSA host KV pool to medium tier"
+                )
+            else:
+                # 16 GB VRAM or compact physical host RAM (<44 GiB usable): stay safe.
+                _apply_kc(
+                    "qsa_host_kv_hot_tokens",
+                    16384 if vram_tier == "32gb" else 8192,
+                    8192,
+                )
+                _apply_kc(
+                    "qsa_host_kv_draft_hot_tokens",
+                    8192 if vram_tier == "32gb" else 4096,
+                    None,
+                )
+                _apply_kc(
+                    "qsa_host_kv_prefill_stage_tokens",
+                    32768 if vram_tier == "32gb" else 16384,
+                    0,
+                )
+                _apply_kc(
+                    "qsa_host_kv_state_blocks", 44 if vram_tier == "32gb" else 29, 0
+                )
+                _apply_kc(
+                    "qsa_host_kv_history_blocks", 192 if vram_tier == "32gb" else 128, 0
+                )
+                if vram_tier == "16gb":
+                    _apply_kc("qsa_host_indexer_history", True, False)
+                report.degradations.append(
+                    f"compact_tier (vram={vram_tier}, "
+                    f"host_ram={hw.host_memory.usable_gib:.0f} GiB): "
+                    "applied conservative QSA host KV pool"
+                )
+
+    elif family == "inkling2":
+        # Inkling 2 Mini (Loop architecture + DSpark7): uses custom rel_attention
+        # with float16 KV, bounded 2048-token prefill budget (fits comfortably in
+        # 32 GiB at ~30.4 GiB peak with 942K KV), and native inkling parsers.
+        if _can_set(
+            "kv_cache_dtype", getattr(engine_args, "kv_cache_dtype", "auto"), "auto"
+        ):
+            _apply("kv_cache_dtype", "float16")
+
+        if _can_set(
+            "enable_prefix_caching",
+            getattr(engine_args, "enable_prefix_caching", None),
+            None,
+        ):
+            _apply("enable_prefix_caching", True)
+
+        target_batched = 1024 if vram_tier == "16gb" else 2048
+        if getattr(
+            engine_args, "enable_chunked_prefill", None
+        ) is not False and _can_set(
+            "max_num_batched_tokens",
+            getattr(engine_args, "max_num_batched_tokens", None),
+            None,
+        ):
+            _apply("max_num_batched_tokens", target_batched)
+
+        target_seqs = 4 if vram_tier == "16gb" else 8
+        if _can_set("max_num_seqs", getattr(engine_args, "max_num_seqs", None), None):
+            _apply("max_num_seqs", target_seqs)
+
+        if (
+            is_server
+            and not getattr(
+                getattr(engine_args, "reasoning_config", None), "reasoning_parser", ""
+            )
+            and _can_set(
+                "reasoning_parser", getattr(engine_args, "reasoning_parser", ""), ""
+            )
+        ):
+            _apply("reasoning_parser", "inkling")
+
+        if vram_tier == "16gb":
             report.degradations.append(
-                f"host_ram_{host_ram_tier} ({hw.host_memory.usable_gib:.0f} GiB "
-                "usable): scaled QSA host KV pool to medium tier"
-            )
-        else:
-            # 16 GB VRAM or compact physical host RAM (<44 GiB usable): stay safe.
-            _apply_kc(
-                "qsa_host_kv_hot_tokens", 16384 if vram_tier == "32gb" else 8192, 8192
-            )
-            _apply_kc(
-                "qsa_host_kv_draft_hot_tokens",
-                8192 if vram_tier == "32gb" else 4096,
-                None,
-            )
-            _apply_kc(
-                "qsa_host_kv_prefill_stage_tokens",
-                32768 if vram_tier == "32gb" else 16384,
-                0,
-            )
-            _apply_kc("qsa_host_kv_state_blocks", 44 if vram_tier == "32gb" else 29, 0)
-            _apply_kc(
-                "qsa_host_kv_history_blocks", 192 if vram_tier == "32gb" else 128, 0
-            )
-            if vram_tier == "16gb":
-                _apply_kc("qsa_host_indexer_history", True, False)
-            report.degradations.append(
-                f"compact_tier (vram={vram_tier}, "
-                f"host_ram={hw.host_memory.usable_gib:.0f} GiB): "
-                "applied conservative QSA host KV pool"
+                "vram_16gb: bounded Inkling2 max_num_batched_tokens=1024 "
+                "and max_num_seqs=4"
             )
 
     else:
-        # Generic SM70 / Inkling2 / other hybrid models: safe conservative tuning.
+        # Generic SM70 / other hybrid models: safe conservative tuning.
         target_batched = 2048 if vram_tier == "16gb" else 4096
         target_seqs = 16 if vram_tier == "16gb" else 64
-        if _can_set(
+        if getattr(
+            engine_args, "enable_chunked_prefill", None
+        ) is not False and _can_set(
             "max_num_batched_tokens",
             getattr(engine_args, "max_num_batched_tokens", None),
             None,

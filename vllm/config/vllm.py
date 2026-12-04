@@ -79,6 +79,8 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
         "Qwen3ForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
 # Compatibility exports: ownership lives with model and platform adapters.
@@ -709,7 +711,8 @@ class VllmConfig:
             else []
         )
         is_qwen4_exp = any(
-            architecture.startswith("Qwen4ExpFor") for architecture in architectures
+            architecture.startswith(("Qwen4ExpFor", "Qwen4MoeFor"))
+            for architecture in architectures
         )
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
@@ -719,6 +722,14 @@ class VllmConfig:
             and self.speculative_config.draft_token_map is not None
         )
         is_mrv2_inkling2_dspark = self._is_inkling2_dspark()
+        is_mrv2_suffix = False
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.method == "suffix"
+        ):
+            from vllm.utils.import_utils import has_arctic_inference
+
+            is_mrv2_suffix = not has_arctic_inference()
         if use_v2_model_runner is not None:
             if is_mrv2_inkling2_dspark and not use_v2_model_runner:
                 raise ValueError(
@@ -742,7 +753,12 @@ class VllmConfig:
         # The old V1 flat-DFlash route is intentionally removed. Force every
         # method='dflash' checkpoint through the MRV2 speculator and fail in
         # _validate_v2_model_runner if another configured feature is unsupported.
-        if is_mrv2_dflash or has_draft_vocab or is_mrv2_inkling2_dspark:
+        if (
+            is_mrv2_dflash
+            or has_draft_vocab
+            or is_mrv2_inkling2_dspark
+            or is_mrv2_suffix
+        ):
             return True
 
         # The model adapter qualifies its speculative metadata, graphs and
@@ -796,7 +812,9 @@ class VllmConfig:
         # Qwen4Exp is a hybrid MoE model whose QSA ring cache and PLE raw-token
         # inputs are implemented by Model Runner V2. Its quantized checkpoint
         # is therefore an explicit V2 route rather than a generic fallback.
-        if any(arch.startswith("Qwen4ExpFor") for arch in architectures):
+        if any(
+            arch.startswith(("Qwen4ExpFor", "Qwen4MoeFor")) for arch in architectures
+        ):
             return True
 
         return not model_config.is_moe and not model_config.is_quantized
@@ -2497,6 +2515,7 @@ class VllmConfig:
                     "eagle3",
                     "mtp",
                     "dflash",
+                    "suffix",
                 )
                 and not self._is_inkling2_dspark()
             ):

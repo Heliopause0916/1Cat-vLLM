@@ -35,6 +35,7 @@ _CPU_RESIDENT_WEIGHT_MARKERS = (
     "per_layer_model_projection",
     "embed_tokens_per_layer",
     "ple_table",
+    "ngram_embedding",
 )
 
 
@@ -248,7 +249,13 @@ def run_sm70_preflight_admission(
 
     tp = max(1, int(getattr(engine_args, "tensor_parallel_size", 1) or 1))
     pp = max(1, int(getattr(engine_args, "pipeline_parallel_size", 1) or 1))
-    dp_local = max(1, int(getattr(engine_args, "data_parallel_size_local", None) or 1))
+    dp_local_raw = getattr(engine_args, "data_parallel_size_local", None)
+    if dp_local_raw is None:
+        dp_total = max(1, int(getattr(engine_args, "data_parallel_size", 1) or 1))
+        dp_external = bool(getattr(engine_args, "data_parallel_external_lb", False))
+        dp_local = 1 if dp_external else dp_total
+    else:
+        dp_local = max(1, int(dp_local_raw or 1))
     requested_gpus = tp * pp * dp_local
 
     # 1. GPU count check.
@@ -271,30 +278,54 @@ def run_sm70_preflight_admission(
 
     # 2. Estimate per-rank VRAM needed (weights + draft + runtime floor).
     kc = getattr(engine_args, "kernel_config", None)
-    exclude_ple = bool(
+    architectures = set(getattr(model_config, "architectures", ()) or ())
+    text = getattr(model_config, "hf_text_config", None)
+    is_qwen4_ple_arch = bool(
+        architectures
+        & {
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        }
+        and getattr(text, "ple_layer_ids", None)
+    )
+    ple_disk_offload = bool(
         kc is not None
         and (
             getattr(kc, "ple_disk_cascade", False)
             or getattr(kc, "ple_disk_only", False)
         )
     )
+    exclude_ple = ple_disk_offload or is_qwen4_ple_arch
     model_path = getattr(model_config, "model", None) or getattr(
         engine_args, "model", None
     )
     gpu_weight_bytes, cpu_ple_bytes = _estimate_dir_weight_bytes(
         model_path, exclude_cpu_ple=exclude_ple
     )
-    # Qwen4Exp checkpoints that bundle PLE weights inside mixed shards keep
-    # ~45% of total safetensor bytes in GPU weights when PLE disk cascade is on.
-    architectures = set(getattr(model_config, "architectures", ()) or ())
+    # Qwen4Exp/Qwen4Moe checkpoints that bundle PLE weights inside mixed shards
+    # keep the FP8 PLE n-gram table on CPU host RAM (or disk cascade), never in
+    # GPU VRAM.
     if (
-        architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
+        is_qwen4_ple_arch
         and exclude_ple
         and cpu_ple_bytes == 0
-        and gpu_weight_bytes > 40 * _GIB
+        and gpu_weight_bytes > 20 * _GIB
     ):
-        # Conservative GPU fraction for Qwen4Exp NVFP4 (~45 GB of ~68 GB)
-        cpu_ple_bytes = int(gpu_weight_bytes * 0.35)
+        ple_dim = int(getattr(text, "ple_embed_dim", 0) or 0)
+        ngram_vocab = int(getattr(text, "ngram_vocab_size_base", 0) or 0)
+        ngram_size = int(getattr(text, "ngram_size", 0) or 0)
+        est_fp8_ple = (
+            ple_dim * ngram_vocab * max(ngram_size - 1, 1)
+            if (ple_dim > 0 and ngram_vocab > 0 and ngram_size >= 2)
+            else 0
+        )
+        if 0 < est_fp8_ple < gpu_weight_bytes:
+            cpu_ple_bytes = est_fp8_ple
+        else:
+            # Conservative GPU fraction for Qwen4Exp NVFP4 (~45 GB of ~68 GB)
+            cpu_ple_bytes = int(gpu_weight_bytes * 0.35)
         gpu_weight_bytes = gpu_weight_bytes - cpu_ple_bytes
 
     draft_bytes = 0
@@ -363,7 +394,10 @@ def run_sm70_preflight_admission(
 
     # 4. Per-GPU free VRAM vs estimated demand.
     min_target_free_gib = (
-        min((g.free_mib / 1024.0) for g in target_gpus if g.total_mib > 0)
+        min(
+            ((g.free_mib / 1024.0) for g in target_gpus if g.total_mib > 0),
+            default=hw.min_gpu_free_vram_gib,
+        )
         if target_gpus
         else hw.min_gpu_free_vram_gib
     )
@@ -464,8 +498,13 @@ def run_sm70_preflight_admission(
     worker_rss_gib = 1.4 * requested_gpus + 1.0
     qsa_host_kv_gib = _estimate_qsa_host_kv_bytes(model_config, engine_args, tp) / _GIB
     ple_row_cache_gib = 0.0
-    if kc is not None and cpu_ple_bytes > 0:
-        ple_row_cache_gib = float(getattr(kc, "ple_row_cache_mib", 1536) or 0) / 1024.0
+    if cpu_ple_bytes > 0:
+        if ple_disk_offload and kc is not None:
+            ple_row_cache_gib = (
+                float(getattr(kc, "ple_row_cache_mib", 1536) or 0) / 1024.0
+            )
+        else:
+            ple_row_cache_gib = cpu_ple_bytes / _GIB
     est_host_ram_gib = worker_rss_gib + qsa_host_kv_gib + ple_row_cache_gib
     report.estimated_host_ram_gib = round(est_host_ram_gib, 2)
 

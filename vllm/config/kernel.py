@@ -1101,7 +1101,10 @@ class KernelConfig:
     """Bound the recurrent-state ID range with authoritative host KV.
 
     Zero retains the shared capacity. A nonzero pool retains active states and
-    bounded prefix checkpoints while history IDs use a separate range.
+    bounded prefix checkpoints while history IDs use a separate range. Blocks
+    above the active minimum hold prefix checkpoints (4 blocks per checkpoint
+    on Flash-Next); size with extra headroom (e.g. +8 blocks) when prefix
+    caching is enabled.
     """
     qsa_host_kv_history_blocks: int = Field(default=0, ge=0)
     """Target history-block capacity when qsa_host_kv_state_blocks is nonzero.
@@ -1208,10 +1211,16 @@ class KernelConfig:
         text = getattr(model, "hf_text_config", None)
         architectures = set(getattr(model, "architectures", ()) or ())
         if not (
-            architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
+            architectures
+            & {
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4ExpForCausalLM",
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4MoeForCausalLM",
+            }
             and getattr(model, "dtype", None) == torch.float16
             and not getattr(model, "enforce_eager", False)
-            and getattr(text, "hidden_size", None) == 2560
+            and getattr(text, "hidden_size", None) in (2048, 2560)
             and getattr(text, "hc_count", None) == 4
         ):
             return False
@@ -1231,8 +1240,16 @@ class KernelConfig:
         if self.sm70_qsa_prep is None:
             self.sm70_qsa_prep = qwen4_sm70
         if self.sm70_hcx is None:
+            model = getattr(cfg, "model_config", None)
+            text = getattr(model, "hf_text_config", None)
             self.sm70_hcx = bool(
                 qwen4_sm70
+                and (
+                    getattr(text, "hc_count", None),
+                    getattr(text, "hidden_size", None),
+                    getattr(text, "hc_lowrank", None),
+                )
+                in ((4, 2560, 320), (4, 2048, 256))
                 and not self.sm70_hcx_diagnostics
                 and getattr(cfg, "lora_config", None) is None
             )
@@ -1253,16 +1270,27 @@ class KernelConfig:
                     getattr(text, "hidden_size", None),
                     getattr(text, "hc_lowrank", None),
                 )
-                == (4, 2560, 320)
+                in ((4, 2560, 320), (4, 2048, 256))
             ):
                 self.hc_weight_storage = "sharded"
                 self.hc_weight_storage_auto = True
             else:
                 self.hc_weight_storage = "replicated"
+        spec = getattr(cfg, "speculative_config", None)
+        spec_method = getattr(spec, "method", None)
+        dflash2_sm70 = False
+        if spec_method in ("dflash", "dflash2"):
+            from vllm.platforms import current_platform
+
+            try:
+                cap = current_platform.get_device_capability()
+            except Exception:
+                cap = None
+            dflash2_sm70 = cap is not None and (cap.major, cap.minor) == (7, 0)
         if self.sm70_top1x is None:
             self.sm70_top1x = qwen4_sm70
         if self.sm70_greedy_verify is None:
-            self.sm70_greedy_verify = prefer
+            self.sm70_greedy_verify = bool(prefer or dflash2_sm70)
         if self.sm70_sparse_target_sampling is None:
             self.sm70_sparse_target_sampling = prefer
         if self.sm70_sparse_target_reference_check is None:
@@ -1272,17 +1300,6 @@ class KernelConfig:
         if self.sm70_mtp_refined_head is None:
             self.sm70_mtp_refined_head = prefer
         if self.sm70_mtp_bounded_target_head is None:
-            spec = getattr(cfg, "speculative_config", None)
-            spec_method = getattr(spec, "method", None)
-            dflash2_sm70 = False
-            if spec_method in ("dflash", "dflash2"):
-                from vllm.platforms import current_platform
-
-                try:
-                    cap = current_platform.get_device_capability()
-                except Exception:
-                    cap = None
-                dflash2_sm70 = cap is not None and (cap.major, cap.minor) == (7, 0)
             self.sm70_mtp_bounded_target_head = bool(prefer or dflash2_sm70)
         if self.sm70_mtp_q8_0_experts is None:
             spec = getattr(cfg, "speculative_config", None)

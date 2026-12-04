@@ -81,10 +81,13 @@ from vllm.v1.spec_decode.profiling import create_step_profiler
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu.async_utils import AsyncOutput, AsyncPoolingOutput
 from vllm.v1.worker.gpu.attn_utils import (
+    VmmKVCacheState,
     build_slot_mappings_by_layer,
+    expand_kv_cache_vmm,
     get_kv_cache_spec,
     init_attn_backend,
     init_kv_cache,
+    rollback_kv_cache_vmm,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import (
@@ -484,7 +487,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if not load_dummy_weights:
             prepare_communication_buffer_for_model(self.model)
-            if self.speculator is not None:
+            if (
+                self.speculator is not None
+                and getattr(self.speculator, "model", None) is not None
+            ):
                 prepare_communication_buffer_for_model(self.speculator.model)
 
         # Initialize the components that require the model.
@@ -659,6 +665,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         self.kv_caches: list[torch.Tensor] = []
+        vmm_state_out: list[VmmKVCacheState] = []
         kv_caches_dict = init_kv_cache(
             self.kv_caches,
             self.compilation_config.static_forward_context,
@@ -668,8 +675,100 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.cache_config.cache_dtype,
             kernel_block_sizes,
             self.vllm_config,
+            vmm_state_out=vmm_state_out,
+        )
+        self._vmm_kv_state: VmmKVCacheState | None = (
+            vmm_state_out[0] if vmm_state_out else None
+        )
+        # Only QSA/host-backed KV backends consume _block_tables_cpu; skipping
+        # the per-step CPU gather + full-row zeroing avoids megabytes of wasted
+        # host memset on every decode step for all other models.
+        self._needs_cpu_block_tables = any(
+            t.host_backed for t in self.kv_cache_config.kv_cache_tensors
+        ) or any(
+            "QSA" in str(g.backend.get_name()).upper()
+            for groups in self.attn_groups
+            for g in groups
         )
         self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+
+    def max_extensible_kv_cache_extra_blocks(self, reclaimable_bytes: int) -> int:
+        """Compute max extra KV blocks fitting within ``reclaimable_bytes``."""
+        vmm_state = getattr(self, "_vmm_kv_state", None)
+        if vmm_state is None or reclaimable_bytes <= 0:
+            return 0
+        total_bpb = sum(vmm_state.bytes_per_block)
+        if total_bpb <= 0:
+            return 0
+        hi = reclaimable_bytes // total_bpb
+        if hi <= 0:
+            return 0
+
+        def _fits(extra: int) -> bool:
+            needed = 0
+            for (idx, buf), bpb in zip(vmm_state.buffers, vmm_state.bytes_per_block):
+                new_bytes = vmm_state.kv_cache_config.kv_cache_tensors[idx].size + (
+                    extra * bpb
+                )
+                if not buf.can_fit(new_bytes):
+                    return False
+                needed += buf.extra_physical_bytes_for(new_bytes)
+                if needed > reclaimable_bytes:
+                    return False
+            return True
+
+        lo = 0
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _fits(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def expand_extensible_kv_cache(self, extra_blocks: int) -> bool:
+        """Expand VMM-backed KV caches in place (zero CUDA graph recapture)."""
+        vmm_state = getattr(self, "_vmm_kv_state", None)
+        if vmm_state is None or extra_blocks <= 0:
+            return False
+        try:
+            expand_kv_cache_vmm(
+                vmm_state=vmm_state,
+                extra_blocks=extra_blocks,
+                runner_kv_caches=self.kv_caches,
+                forward_context=self.compilation_config.static_forward_context,
+                attn_groups=self.attn_groups,
+                cache_dtype=self.cache_config.cache_dtype,
+                kernel_block_sizes=self._kernel_block_sizes,
+            )
+            self.cache_config.num_gpu_blocks = vmm_state.kv_cache_config.num_blocks
+            if hasattr(self, "_kv_block_zeroer"):
+                self._init_kv_zero_meta()
+            return True
+        except Exception as exc:
+            logger.warning(
+                "VMM KV cache expansion by +%d blocks failed; keeping initial "
+                "allocation: %s",
+                extra_blocks,
+                exc,
+            )
+            return False
+
+    def rollback_extensible_kv_cache(self) -> None:
+        vmm_state = getattr(self, "_vmm_kv_state", None)
+        if vmm_state is None:
+            return
+        rollback_kv_cache_vmm(
+            vmm_state=vmm_state,
+            runner_kv_caches=self.kv_caches,
+            forward_context=self.compilation_config.static_forward_context,
+            attn_groups=self.attn_groups,
+            cache_dtype=self.cache_config.cache_dtype,
+            kernel_block_sizes=self._kernel_block_sizes,
+        )
+        self.cache_config.num_gpu_blocks = vmm_state.kv_cache_config.num_blocks
+        if hasattr(self, "_kv_block_zeroer"):
+            self._init_kv_zero_meta()
 
     def _init_kv_zero_meta(self) -> None:
         """Precompute metadata used to clear newly allocated cache blocks."""
@@ -806,7 +905,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = hidden_states
             if hasattr(self.model, "get_mtp_target_hidden_states"):
                 pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
-                spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
+                if pre_hc_hidden_states is not None:
+                    spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
             self.speculator.propose(
                 input_batch=input_batch,
                 attn_metadata=attn_metadata,
@@ -1031,6 +1131,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if req_idx is None:
             return False
         self.model_state.remove_request(req_idx)
+        if self.speculator is not None and hasattr(self.speculator, "remove_request"):
+            self.speculator.remove_request(req_idx)
         if self.pp_handler is not None:
             self.pp_handler.on_req_idx_freed(req_idx)
         if self.encoder_cache is not None:
@@ -1054,32 +1156,45 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for mm_hash in scheduler_output.free_encoder_mm_hashes:
                 self.encoder_cache.free_encoder_cache(mm_hash)
 
-    def update_pp_decode_requests(self) -> None:
+    def update_pp_decode_requests(
+        self, scheduler_output: SchedulerOutput | None = None
+    ) -> None:
         pp_handler = getattr(self, "pp_handler", None)
         if pp_handler is None:
             return
-        outputs = pp_handler.get_prev_sampled_outputs()
-        if outputs is None:
-            return
-        idx_mapping = outputs["idx_mapping"]
-        sampled_tokens = outputs["sampled_tokens"]
-        num_sampled = outputs["num_sampled"]
-        num_rejected = outputs["num_rejected"]
-        assert idx_mapping is not None
-        assert sampled_tokens is not None
-        assert num_sampled is not None
-        assert num_rejected is not None
-        self.postprocess_sampled(
-            idx_mapping,
-            sampled_tokens,
-            num_sampled,
-            num_rejected,
-        )
-        scatter_draft_tokens(
-            self.req_states.draft_tokens,
-            idx_mapping,
-            outputs["draft_tokens"],
-        )
+        scheduled_req_indices: set[int] | None = None
+        if scheduler_output is not None and scheduler_output.num_scheduled_tokens:
+            req_id_to_index = self.req_states.req_id_to_index
+            scheduled_req_indices = {
+                req_id_to_index[rid]
+                for rid in scheduler_output.num_scheduled_tokens
+                if rid in req_id_to_index
+            }
+        if hasattr(pp_handler, "drain_ready_sampled_outputs"):
+            outputs_list = pp_handler.drain_ready_sampled_outputs(scheduled_req_indices)
+        else:
+            single = pp_handler.get_prev_sampled_outputs()
+            outputs_list = [single] if single is not None else []
+        for outputs in outputs_list:
+            idx_mapping = outputs["idx_mapping"]
+            sampled_tokens = outputs["sampled_tokens"]
+            num_sampled = outputs["num_sampled"]
+            num_rejected = outputs["num_rejected"]
+            assert idx_mapping is not None
+            assert sampled_tokens is not None
+            assert num_sampled is not None
+            assert num_rejected is not None
+            self.postprocess_sampled(
+                idx_mapping,
+                sampled_tokens,
+                num_sampled,
+                num_rejected,
+            )
+            scatter_draft_tokens(
+                self.req_states.draft_tokens,
+                idx_mapping,
+                outputs["draft_tokens"],
+            )
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
@@ -1362,10 +1477,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
         )
-        input_batch._block_tables_cpu = self.block_tables.gather_block_tables_cpu(  # type: ignore[attr-defined]
-            input_batch.idx_mapping_np,
-            num_reqs_padded=input_batch.num_reqs_after_padding,
-        )
+        if getattr(self, "_needs_cpu_block_tables", False):
+            input_batch._block_tables_cpu = self.block_tables.gather_block_tables_cpu(  # type: ignore[attr-defined]
+                input_batch.idx_mapping_np,
+                num_reqs_padded=input_batch.num_reqs_after_padding,
+            )
+        else:
+            input_batch._block_tables_cpu = None  # type: ignore[attr-defined]
         # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
         # Kernel pads beyond num_tokens with PAD_SLOT_ID.
         slot_mappings = self.block_tables.compute_slot_mappings(
@@ -1415,7 +1533,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else:
                 sampler_output = sparse_result
         elif (
-            getattr(self.speculator, "samples_plain_steps", False)
+            self.speculator is not None
+            and getattr(self.speculator, "samples_plain_steps", False)
             and self.lora_config is None
             and self.rejection_sampler is not None
         ):
@@ -1573,7 +1692,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.device.type == "cuda":
                 self.mixed_prefill_timer.begin(scheduler_output)
             # Update the request states.
-            self.update_pp_decode_requests()
+            self.update_pp_decode_requests(scheduler_output)
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
@@ -1901,11 +2020,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch.is_prefilling_np is not None
                     and not input_batch.is_prefilling_np.all()
                 ):
-                    prefill_mask = torch.as_tensor(
+                    prefill_mask = async_copy_to_gpu(
                         input_batch.is_prefilling_np,
-                        dtype=torch.bool,
                         device=input_batch.idx_mapping.device,
-                    )
+                    ).to(torch.bool)
                     pp_idx_mapping = torch.where(
                         prefill_mask, input_batch.idx_mapping, -1
                     )
@@ -2020,7 +2138,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = hidden_states
             if hasattr(self.model, "get_mtp_target_hidden_states"):
                 pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
-                spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
+                if pre_hc_hidden_states is not None:
+                    spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
             mtp_draft_start = self._step_profiler.start_context(mtp_profile_ctx)
             if self._ple_draft_ring is not None:
                 # The committed state now ends at each request's bonus token.
@@ -2207,6 +2326,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             del self.model
 
         gc.collect()
+        vmm_state = getattr(self, "_vmm_kv_state", None)
+        if vmm_state is not None:
+            torch.accelerator.synchronize()
+            for _, buf in vmm_state.buffers:
+                buf.close()
+            self._vmm_kv_state = None
         torch.accelerator.empty_cache()
         logger.debug("Cleaned up model weights, KV caches, and workspace")
 

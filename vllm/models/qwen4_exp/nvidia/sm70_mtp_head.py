@@ -22,6 +22,17 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 
+def _load_hot_ranking_any(ranking_path: str) -> torch.Tensor | None:
+    if ranking_path.endswith(".pt"):
+        payload = torch.load(ranking_path, map_location="cpu", weights_only=False)
+        if isinstance(payload, dict) and "global_ranking" in payload:
+            return payload["global_ranking"].to(torch.int64)
+        if isinstance(payload, torch.Tensor):
+            return payload.to(torch.int64)
+        return None
+    return _load_hot_ranking(ranking_path)
+
+
 class MTPQPN8Head(nn.Module):
     def __init__(self, head):
         super().__init__()
@@ -42,8 +53,10 @@ class MTPQPN8Head(nn.Module):
         self.register_buffer("scales", scales, persistent=False)
         self.hot_ids: torch.Tensor | None = None
 
-    def prepare_hot_vocabulary(self, count: int) -> None:
+    def prepare_hot_vocabulary(self, count: int, ranking_path: str = "") -> None:
         """FR-Spec: keep a balanced share of the ``count`` hottest rows."""
+        from pathlib import Path
+
         import torch.distributed as dist
 
         from vllm.distributed import get_tp_group
@@ -52,13 +65,58 @@ class MTPQPN8Head(nn.Module):
         world, rank = group.world_size, group.rank_in_group
         local = self.head.weight
         rows = local.shape[0]
-        vocab = self.shard_indices.org_vocab_end_index - (
-            self.shard_indices.org_vocab_start_index
-        )
+        start = self.shard_indices.org_vocab_start_index
+        vocab = self.shard_indices.org_vocab_end_index - start
         if rows * world != 248320 or vocab != rows:
             logger.info_once("SM70 draft hot vocabulary skipped: padded shards.")
             return
         count = min(count, rows * world)
+        ranking: torch.Tensor | None = None
+        if not ranking_path:
+            default_asset = (
+                Path(__file__).resolve().parents[3]
+                / "assets"
+                / f"sm70_mtp_dynamic_vocab_qwen36_27b_tp{world}.pt"
+            )
+            if default_asset.is_file():
+                ranking_path = str(default_asset)
+        if ranking_path == "qwen4_bpe_special":
+            # Qwen4 tiktoken.model orders BPE ranks 0..248043 by merge frequency,
+            # followed by all 33 special tokens at 248044..248076. Keep the top
+            # (count - 33) BPE IDs plus all 33 special tokens.
+            special = torch.arange(248044, 248077, dtype=torch.int64)
+            n_bpe = max(0, count - int(special.numel()))
+            ranking = torch.cat([torch.arange(0, n_bpe, dtype=torch.int64), special])
+        elif ranking_path:
+            ranking = _load_hot_ranking_any(ranking_path)
+            if ranking is not None:
+                ranking = ranking[(ranking >= 0) & (ranking < 248320)]
+        if ranking is not None and ranking.numel() > 0:
+            # Distribute ranked hot IDs evenly across TP ranks via round-robin
+            # (instead of keeping owner-shard locality, which heavily skews
+            # toward rank 0's lower BPE IDs and inflates rows/rank >2x).
+            top_ids = ranking[: min(count, ranking.numel())].to(local.device)
+            ids = top_ids[rank::world].contiguous()
+            pad = (-ids.numel()) % 32
+            if pad:
+                ids = torch.cat([ids, ids[-1:].expand(pad)])
+            gathered = [torch.empty_like(local) for _ in range(world)]
+            dist.all_gather(gathered, local.contiguous(), group=group.device_group)
+            full = torch.cat(gathered)
+            del gathered
+            codes, scales = prepare_channel_qpn8_weight(full[ids.long()].contiguous())
+            del full
+            self.register_buffer("hot_codes", codes, persistent=False)
+            self.register_buffer("hot_scales", scales, persistent=False)
+            self.hot_ids = ids.to(torch.int32)
+            logger.info_once(
+                "SM70 draft hot vocabulary (ranked balanced): %d ids, "
+                "%d rows per rank (%s).",
+                count,
+                ids.numel(),
+                ranking_path,
+            )
+            return
         gathered = [torch.empty_like(local) for _ in range(world)]
         dist.all_gather(gathered, local.contiguous(), group=group.device_group)
         full = torch.cat(gathered)
@@ -90,7 +148,7 @@ class MTPQPN8Head(nn.Module):
         rows = x.numel() // x.shape[-1]
         if x.dtype != torch.float16 or not 1 <= rows <= 32:
             return self.head.quant_method.apply(self.head, x, bias)
-        x2 = x.reshape(rows, 2560).contiguous()
+        x2 = x.reshape(rows, x.shape[-1]).contiguous()
         out = x.new_empty(rows, self.weight.shape[0])
         ops.fp8_qpn8_gemm_sm70_out(
             out, x2, self.codes, self.scales, 8 if rows <= 16 else 16, 2, True, False
@@ -129,6 +187,9 @@ class MTPQPN8Head(nn.Module):
                 False,
             )
             pairs = logits.new_empty((rows, 2), dtype=torch.float32)
+            if hasattr(torch.ops._C, "sm70_mtp_hot_local_top1_out"):
+                torch.ops._C.sm70_mtp_hot_local_top1_out(pairs, logits, self.hot_ids)
+                return pairs
             partial = logits.new_empty(
                 (rows, (hot + 511) // 512, 2), dtype=torch.float32
             )
@@ -326,16 +387,18 @@ def prepare_mtp_gguf_hot_head(head, hot: int, ranking_path: str = ""):
         logger.info_once("SM70 GGUF draft hot vocabulary skipped: padded shards.")
         return None
     if ranking_path:
-        ranking = _load_hot_ranking(ranking_path)
-        ranking = ranking[(ranking >= 0) & (ranking < 248320)]
-        return MTPGGUFHotHead(
-            head,
-            min(hot, ranking.numel()),
-            group.world_size,
-            group.rank_in_group,
-            group,
-            ranking,
-        )
+        ranking = _load_hot_ranking_any(ranking_path)
+        if ranking is not None and ranking.numel() > 0:
+            ranking = ranking[(ranking >= 0) & (ranking < 248320)]
+            if ranking.numel() > 0:
+                return MTPGGUFHotHead(
+                    head,
+                    min(hot, ranking.numel()),
+                    group.world_size,
+                    group.rank_in_group,
+                    group,
+                    ranking,
+                )
     # Hot ids must lie in rank 0's contiguous shard.
     count = min(hot, rows)
     return MTPGGUFHotHead(head, count, group.world_size, group.rank_in_group, group)
@@ -354,7 +417,8 @@ def prepare_mtp_qpn8_head(head, hot: int = 0, ranking_path: str = ""):
         or not weight.is_cuda
         or weight.dtype != torch.float16
         or weight.ndim != 2
-        or weight.shape[1] != 2560
+        or weight.shape[1] < 64
+        or weight.shape[1] % 64 != 0
         or weight.shape[0] < 32
         or weight.shape[0] % 32 != 0
         or any(
@@ -366,5 +430,5 @@ def prepare_mtp_qpn8_head(head, hot: int = 0, ranking_path: str = ""):
     view = MTPQPN8Head(head)
     logger.info_once("SM70 Flash-Next draft-only channel-QPN8 head prepared (M1..32).")
     if hot > 0:
-        view.prepare_hot_vocabulary(hot)
+        view.prepare_hot_vocabulary(hot, ranking_path)
     return view

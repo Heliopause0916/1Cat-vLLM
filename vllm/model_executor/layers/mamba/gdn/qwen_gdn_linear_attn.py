@@ -620,6 +620,7 @@ def _qwen_gdn_run_recurrent_core(
     layer_name: LayerNameType,
     conv_state_cache: torch.Tensor | None = None,
     ssm_state_cache: torch.Tensor | None = None,
+    z: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the Qwen GDN recurrent core through one strategy boundary.
 
@@ -627,6 +628,22 @@ def _qwen_gdn_run_recurrent_core(
     Only the recurrent-state commit semantics differ between non-spec and
     active speculative decode, so keep that dispatch localized here.
     """
+    if z is not None and self._supports_sm70_fused_norm_verify():
+        if conv_state_cache is None or ssm_state_cache is None:
+            conv_state_cache, ssm_state_cache = _resolve_qwen_gdn_kv_cache_args(
+                layer_name,
+                core_attn_out,
+            )
+        return torch.ops.vllm.qwen_gdn_attention_core_fused_norm(
+            mixed_qkv,
+            b,
+            a,
+            z,
+            core_attn_out,
+            conv_state_cache,
+            ssm_state_cache,
+            layer_name,
+        )
     if self.gdn_policy.projection.context_core:
         torch.ops.vllm.qwen_gdn_attention_core_context(
             mixed_qkv,
@@ -2765,6 +2782,19 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ):
         return self._forward_method(hidden_states, output)
 
+    def _supports_sm70_fused_norm_verify(self) -> bool:
+        return bool(
+            getattr(self, "verification_update", None) is not None
+            and current_platform.is_device_capability(70)
+            and self.norm.weight.shape == (128,)
+            and self.norm.weight.dtype in (torch.float16, torch.float32)
+            and self.norm.weight.is_contiguous()
+            and self.norm.group_size is None
+            and self.norm.norm_before_gate
+            and self.norm.activation in ("silu", "swish", "sigmoid")
+            and hasattr(torch.ops._C, "sm70_gdn_verify_gated_norm_out")
+        )
+
     def _compute_output_projection(
         self,
         core_attn_out: torch.Tensor,
@@ -3084,7 +3114,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 a,
                 layer_name,
             )
-            core_attn_out = torch.zeros_like(z)
+            fuse_gdn_norm = self._supports_sm70_fused_norm_verify()
+            core_attn_out = (
+                torch.empty_like(z) if fuse_gdn_norm else torch.zeros_like(z)
+            )
             conv_state_cache, ssm_state_cache = _resolve_qwen_gdn_kv_cache_args(
                 layer_name,
                 core_attn_out,
@@ -3098,8 +3131,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 layer_name=layer_name,
                 conv_state_cache=conv_state_cache,
                 ssm_state_cache=ssm_state_cache,
+                z=z if fuse_gdn_norm else None,
             )
-            if self.gdn_policy.projection.output_projection:
+            if output is not None and (
+                self.gdn_policy.projection.output_projection or fuse_gdn_norm
+            ):
                 torch.ops.vllm.qwen_gdn_output_projection(
                     core_attn_out,
                     z,
@@ -3114,12 +3150,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 1: Input Projection
         # ============================================================
-        _sm70_gdn_graph_buffer_copy(
-            "gdn_hidden_states",
-            layer_name,
-            hidden_states,
-            "proj",
-        )
         hidden_states = _sm70_dump_gdn_projection_tensor(
             "gdn_hidden_states",
             layer_name,
@@ -3228,7 +3258,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             not (
                 used_fn_gdn_prefill
                 and num_tokens >= 256
-                and self.gdn_policy.projection.output_projection
+                and (
+                    self.gdn_policy.projection.output_projection
+                    or not torch.compiler.is_compiling()
+                )
                 and not self.gdn_preparation.legacy
             )
             and self.gdn_policy.projection.z_contiguous
@@ -3241,8 +3274,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Note: we should not use torch.empty here like other attention backends,
         # see discussions in https://github.com/vllm-project/vllm/pull/28182
-        core_factory = torch.zeros
-        if not torch.compiler.is_compiling() and self.gdn_policy.direct_prefill_output:
+        fuse_gdn_norm = self._supports_sm70_fused_norm_verify()
+        core_factory = torch.empty if fuse_gdn_norm else torch.zeros
+        if (
+            not fuse_gdn_norm
+            and not torch.compiler.is_compiling()
+            and self.gdn_policy.direct_prefill_output
+        ):
             attn_meta_raw = get_forward_context().attn_metadata
             if isinstance(attn_meta_raw, dict):
                 attn_meta = attn_meta_raw.get(self.prefix)
@@ -3272,12 +3310,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             layer_name=layer_name,
             conv_state_cache=conv_state_cache,
             ssm_state_cache=ssm_state_cache,
+            z=z if fuse_gdn_norm else None,
         )
 
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        if self.gdn_policy.projection.output_projection:
+        if output is not None and (
+            self.gdn_policy.projection.output_projection or fuse_gdn_norm
+        ):
             torch.ops.vllm.qwen_gdn_output_projection(
                 core_attn_out,
                 z,
@@ -3734,7 +3775,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and metadata.num_prefills == metadata.num_decodes == 0
             and requests > 0
             and tokens % requests == 0
-            and 1 <= tokens // requests <= 8
+            and 1
+            <= tokens // requests
+            <= (8 if getattr(self, "_spec_replay", False) else 16)
             and metadata.spec_sequence_masks is not None
             and metadata.ddtree_parent_ids is None
             and metadata.spec_query_start_loc is not None
@@ -3977,7 +4020,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 mixed_qkv.is_contiguous()
                 or (
                     attn_metadata.spec_sequence_masks is not None
-                    and (mixed_qkv.shape[0] in (5, 20) or spec_replay)
+                    and (mixed_qkv.shape[0] in (3, 4, 5, 6, 12, 20, 24) or spec_replay)
                     and mixed_qkv.stride(1) == 1
                     and mixed_qkv.stride(0) >= mixed_qkv.shape[1]
                 )
@@ -4390,7 +4433,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and mixed_qkv_spec.stride(0) % 2 == 0
                     and 1
                     <= mixed_qkv_spec.shape[0]
-                    <= attn_metadata.num_spec_decodes * 8
+                    <= attn_metadata.num_spec_decodes * (8 if spec_replay else 16)
                 )
                 or (
                     local_k_heads == 4
@@ -4398,7 +4441,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and (
                         mixed_qkv_spec.is_contiguous()
                         or (
-                            (mixed_qkv_spec.shape[0] in (5, 20) or spec_replay)
+                            (
+                                mixed_qkv_spec.shape[0] in (3, 4, 5, 6, 12, 20, 24)
+                                or spec_replay
+                            )
                             and mixed_qkv_spec.stride(1) == 1
                             and mixed_qkv_spec.stride(0) >= mixed_qkv_spec.shape[1]
                         )
@@ -4601,7 +4647,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         spec_state_slot_selectors,
                         replay=self._spec_replay_args() if spec_replay else None,
                         fused_norm=(
-                            (_fused_z, self.norm.weight, self.norm.eps)
+                            (
+                                _fused_z,
+                                self.norm.weight,
+                                -float(self.norm.eps)
+                                if self.norm.activation == "sigmoid"
+                                else float(self.norm.eps),
+                            )
                             if _use_fused_norm
                             else None
                         ),
@@ -5605,7 +5657,13 @@ def qwen_gdn_attention_core_spec_commit(
                     else None
                 ),
                 fused_norm=(
-                    (_fused_z, self.norm.weight, self.norm.eps)
+                    (
+                        _fused_z,
+                        self.norm.weight,
+                        -float(self.norm.eps)
+                        if self.norm.activation == "sigmoid"
+                        else float(self.norm.eps),
+                    )
                     if _use_fused_norm
                     else None
                 ),
@@ -5619,6 +5677,7 @@ def qwen_gdn_attention_core_spec_commit(
                     f"state={ssm_state.dtype})."
                 )
             if verified is not None:
+                self._sm70_core_out_uninitialized = False
                 if _use_fused_norm:
                     self._sm70_norm_fused_done = True
                 if not direct_verify_out:
@@ -5627,6 +5686,9 @@ def qwen_gdn_attention_core_spec_commit(
                     "core_out", layer_name, core_attn_out, metadata_source
                 )
                 return core_attn_out
+            if getattr(self, "_sm70_core_out_uninitialized", False):
+                core_attn_out.zero_()
+                self._sm70_core_out_uninitialized = False
         if isinstance(self, QwenGatedDeltaNetAttention) and (
             self._can_use_dflash2_packed_gdn_verify(
                 mixed_qkv=mixed_qkv_spec,
@@ -6497,6 +6559,84 @@ direct_register_custom_op(
     op_func=qwen_gdn_attention_core_context,
     mutates_args=["core_attn_out"],
     fake_impl=qwen_gdn_attention_core_context_fake,
+)
+
+
+def qwen_gdn_attention_core_fused_norm(
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    z: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    conv_state_cache: torch.Tensor,
+    ssm_state_cache: torch.Tensor,
+    layer_name: LayerNameType,
+) -> torch.Tensor:
+    """Run GDN core with fused gated RMSNorm on SM70 pure-spec decode."""
+    layer_name = _resolve_layer_name(layer_name)
+    forward_context: ForwardContext = get_forward_context()
+    self = forward_context.no_compile_layers[layer_name]
+    attn_meta_raw = forward_context.attn_metadata
+    attn_meta = (
+        attn_meta_raw.get(layer_name) if isinstance(attn_meta_raw, dict) else None
+    )
+    pure_spec = bool(
+        attn_meta is not None
+        and getattr(attn_meta, "num_prefills", 1) == 0
+        and getattr(attn_meta, "num_decodes", 1) == 0
+        and getattr(attn_meta, "num_spec_decodes", 0) > 0
+        and z.ndim == 3
+        and z.dtype == torch.float16
+        and z.is_contiguous()
+        and core_attn_out.is_contiguous()
+        and z.shape == core_attn_out.shape
+        and int(getattr(attn_meta, "num_spec_decodes", 0)) * z.shape[1] <= 4096
+    )
+    if pure_spec:
+        self._sm70_fused_norm_z = z
+        self._sm70_core_out_uninitialized = True
+    else:
+        self._sm70_fused_norm_z = None
+        self._sm70_core_out_uninitialized = False
+        core_attn_out.zero_()
+    try:
+        self._forward_core(
+            mixed_qkv=mixed_qkv,
+            b=b,
+            a=a,
+            core_attn_out=core_attn_out,
+            kv_cache=(conv_state_cache, ssm_state_cache),
+        )
+    finally:
+        self._sm70_fused_norm_z = None
+        self._sm70_core_out_uninitialized = False
+    return core_attn_out
+
+
+def qwen_gdn_attention_core_fused_norm_fake(
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    z: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    conv_state_cache: torch.Tensor,
+    ssm_state_cache: torch.Tensor,
+    layer_name: LayerNameType,
+) -> torch.Tensor:
+    del mixed_qkv, b, a, z, conv_state_cache, ssm_state_cache, layer_name
+    return core_attn_out
+
+
+direct_register_custom_op(
+    op_name="qwen_gdn_attention_core_fused_norm",
+    op_func=qwen_gdn_attention_core_fused_norm,
+    mutates_args=[
+        "mixed_qkv",
+        "core_attn_out",
+        "conv_state_cache",
+        "ssm_state_cache",
+    ],
+    fake_impl=qwen_gdn_attention_core_fused_norm_fake,
 )
 
 direct_register_custom_op(

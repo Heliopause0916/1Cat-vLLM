@@ -336,11 +336,20 @@ def _apply_sm70_frontend_defaults(
     ):
         model_cfg = getattr(vllm_config, "model_config", None)
         archs = set(getattr(model_cfg, "architectures", ()) or ())
-        if archs & {
+        if any("inkling" in a.lower() for a in archs):
+            args.enable_auto_tool_choice = True
+            args.tool_call_parser = "inkling"
+            logger.info(
+                "SM70 auto-profile: enabled enable_auto_tool_choice=True "
+                "with tool_call_parser='inkling' for Inkling2 model."
+            )
+        elif archs & {
             "Qwen3_5ForConditionalGeneration",
             "Qwen3_5ForCausalLM",
             "Qwen4ExpForConditionalGeneration",
             "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
         }:
             tpl_str = resolved_chat_template or ""
             if not tpl_str and renderer is not None:
@@ -350,12 +359,17 @@ def _apply_sm70_frontend_defaults(
                     or getattr(getattr(tok, "tokenizer", None), "chat_template", None)
                     or ""
                 )
-            if "<tool_call>" in tpl_str and "<function=" in tpl_str:
+            is_qwen4_moe = bool(
+                archs & {"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"}
+            )
+            if ("<tool_call>" in tpl_str and "<function=" in tpl_str) or (
+                is_qwen4_moe and not tpl_str
+            ):
                 args.enable_auto_tool_choice = True
                 args.tool_call_parser = "qwen3_coder"
                 logger.info(
                     "SM70 auto-profile: enabled enable_auto_tool_choice=True "
-                    "with tool_call_parser='qwen3_coder' for Qwen3 XML "
+                    "with tool_call_parser='qwen3_coder' for Qwen3/4 XML "
                     "tool-call template."
                 )
 
